@@ -176,6 +176,18 @@ const sum=(a,f)=>r2(a.reduce((t,x)=>t+f(x),0));
 const opts=(arr,sel)=>arr.map(([v,t])=>`<option value="${esc(v)}"${String(v)===String(sel)?' selected':''}>${esc(t)}</option>`).join('');
 const stateOpts=sel=>opts(Object.entries(STATES),sel);
 const GSTIN_RE=/^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
+const PAN_RE=/^[A-Z]{5}\d{4}[A-Z]$/;
+// Editable defaults — rates and thresholds change by Finance Act / CBDT notification; verify before relying on them.
+const TDS_DEFAULT=[
+ {code:'194C',name:'Contractors / sub-contractors',rInd:1,rOth:2,single:30000,annual:100000,onExcess:false},
+ {code:'194H',name:'Commission / brokerage',rInd:2,rOth:2,single:0,annual:20000,onExcess:false},
+ {code:'194I(a)',name:'Rent – plant & machinery',rInd:2,rOth:2,single:0,annual:600000,onExcess:false},
+ {code:'194I(b)',name:'Rent – land, building, furniture',rInd:10,rOth:10,single:0,annual:600000,onExcess:false},
+ {code:'194J(a)',name:'Technical services / call centre',rInd:2,rOth:2,single:0,annual:50000,onExcess:false},
+ {code:'194J(b)',name:'Professional fees / directors',rInd:10,rOth:10,single:0,annual:50000,onExcess:false},
+ {code:'194A',name:'Interest (other than on securities)',rInd:10,rOth:10,single:0,annual:10000,onExcess:false},
+ {code:'194Q',name:'Purchase of goods (above ₹50 lakh)',rInd:0.1,rOth:0.1,single:0,annual:5000000,onExcess:true},
+ {code:'194T',name:'Partner remuneration / interest',rInd:10,rOth:10,single:0,annual:20000,onExcess:false}];
 function inWords(n){
   n=r2(n);const rs=Math.floor(n),ps=Math.round((n-rs)*100);
   const a=['','One','Two','Three','Four','Five','Six','Seven','Eight','Nine','Ten','Eleven','Twelve','Thirteen','Fourteen','Fifteen','Sixteen','Seventeen','Eighteen','Nineteen'];
@@ -217,11 +229,11 @@ function blank(){
       L('sales','Sales','Sales Accounts'),L('purchase','Purchases','Purchase Accounts'),
       L('ocgst','Output CGST','Duties & Taxes'),L('osgst','Output SGST','Duties & Taxes'),L('oigst','Output IGST','Duties & Taxes'),
       L('icgst','Input CGST','Duties & Taxes'),L('isgst','Input SGST','Duties & Taxes'),L('iigst','Input IGST','Duties & Taxes'),
-      L('capital','Capital Account','Capital Account'),L('roundoff','Round Off','Indirect Expenses'),
+      L('capital','Capital Account','Capital Account'),L('roundoff','Round Off','Indirect Expenses'),L('tdsrec','TDS Receivable','Current Assets'),
       L('rent','Rent','Indirect Expenses',false),L('salary','Salaries & Wages','Indirect Expenses',false),
       L('elec','Electricity','Indirect Expenses',false),L('misc','Office & Misc Expenses','Indirect Expenses',false),
       L('freight','Freight Inward','Direct Expenses',false),L('intinc','Interest Income','Indirect Incomes',false)],
-    parties:[],items:[],vouchers:[],seq:{}
+    parties:[],items:[],vouchers:[],seq:{},tds:{sections:clone(TDS_DEFAULT),noPanRate:20}
   };
 }
 let persistTimer=null;
@@ -229,7 +241,7 @@ function persistNow(){if(persistTimer){clearTimeout(persistTimer);persistTimer=n
 function persist(){if(typeof hold!=='undefined'&&hold)return;if(persistTimer)clearTimeout(persistTimer);persistTimer=setTimeout(persistNow,400)} // batched: many saves in a row cost one write
 addEventListener('pagehide',()=>{if(persistTimer)persistNow()});
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden'&&persistTimer)persistNow()});
-function loadState(){try{const j=localStorage.getItem(KEY);if(j){S=JSON.parse(j);return}}catch(e){}S=blank()}
+function loadState(){try{const j=localStorage.getItem(KEY);if(j){S=JSON.parse(j);migrate();return}}catch(e){}S=blank()}
 const dirty=()=>{IDX=null;persist()};
 const led=id=>S.ledgers.find(l=>l.id===id);
 const party=id=>S.parties.find(p=>p.id===id);
@@ -306,21 +318,30 @@ function calcInv(v){
   return{lines,intra,taxable,cg,sg,ig,tax:r2(cg+sg+ig),grand,total,ro:r2(total-grand)};
 }
 function post(v){
-  const T=TYPES[v.type];const E=[];
+  const T=TYPES[v.type];const E=[];v.tdsList=[];
   const add=(l,dr,cr)=>{dr=r2(dr||0);cr=r2(cr||0);if(dr||cr)E.push({l,dr,cr})};
   if(T.kind==='inv'){
     const c=calcInv(v);v.calc=c;const pl=plId(v.party);v.amount=c.total;
     const out=v.type==='sales'||v.type==='creditnote';
     const tx=out?['ocgst','osgst','oigst']:['icgst','isgst','iigst'];
     const taxAmt=[c.cg,c.sg,c.ig],main=out?'sales':'purchase';
+    let tAmt=0;
+    if(v.type==='purchase'&&v.tds&&v.tds.sec){tAmt=r2(+v.tds.amt||0);v.tdsList=[{sec:v.tds.sec,party:v.party,base:r2(+v.tds.base||c.taxable),rate:+v.tds.rate||0,amt:tAmt}]}
     if(v.type==='sales'){add(pl,c.total,0);add(main,0,c.taxable);tx.forEach((t,i)=>add(t,0,taxAmt[i]));c.ro>0?add('roundoff',0,c.ro):add('roundoff',-c.ro,0)}
     if(v.type==='creditnote'){add(pl,0,c.total);add(main,c.taxable,0);tx.forEach((t,i)=>add(t,taxAmt[i],0));c.ro>0?add('roundoff',c.ro,0):add('roundoff',0,-c.ro)}
-    if(v.type==='purchase'){add(pl,0,c.total);add(main,c.taxable,0);tx.forEach((t,i)=>add(t,taxAmt[i],0));c.ro>0?add('roundoff',c.ro,0):add('roundoff',0,-c.ro)}
+    if(v.type==='purchase'){add(pl,0,c.total-tAmt);if(tAmt)add(tdsLedger(v.tds.sec),0,tAmt);add(main,c.taxable,0);tx.forEach((t,i)=>add(t,taxAmt[i],0));c.ro>0?add('roundoff',c.ro,0):add('roundoff',0,-c.ro)}
     if(v.type==='debitnote'){add(pl,c.total,0);add(main,0,c.taxable);tx.forEach((t,i)=>add(t,0,taxAmt[i]));c.ro>0?add('roundoff',0,c.ro):add('roundoff',-c.ro,0)}
   }else if(T.kind==='cash'){
-    const tot=sum(v.rows,r=>+r.amt||0);v.amount=tot;
-    if(v.type==='receipt'){add(v.bank,tot,0);v.rows.forEach(r=>add(r.l,0,+r.amt))}
-    else{add(v.bank,0,tot);v.rows.forEach(r=>add(r.l,+r.amt,0))}
+    const tot=sum(v.rows,r=>+r.amt||0);
+    if(v.type==='receipt'){ // optional TDS deducted by the customer is received as a credit in 'TDS Receivable'
+      const tr=sum(v.rows,r=>+r.tdsr||0);v.amount=r2(tot+tr);
+      add(v.bank,tot,0);if(tr)add('tdsrec',tr,0);v.rows.forEach(r=>add(r.l,0,(+r.amt||0)+(+r.tdsr||0)));
+    }else{ // payment: TDS deducted from the gross amount is held in 'TDS Payable - <section>'
+      const tt=sum(v.rows,r=>+r.tamt||0);v.amount=tot;
+      add(v.bank,0,tot-tt);
+      v.rows.forEach(r=>{add(r.l,+r.amt,0);if(+r.tamt>0)add(tdsLedger(r.tsec),0,+r.tamt);
+        if(r.tsec)v.tdsList.push({sec:r.tsec,party:deducteeOf(r),base:+r.amt||0,rate:+r.trate||0,amt:r2(+r.tamt||0)})});
+    }
   }else if(T.kind==='contra'){v.amount=+v.amt;add(v.to,+v.amt,0);add(v.from,0,+v.amt)}
   else{v.amount=sum(v.rows,r=>+r.dr||0);v.rows.forEach(r=>add(r.l,+r.dr,+r.cr))}
   v.entries=E;return v;
@@ -348,6 +369,11 @@ function validateVoucher(v,skipStock){
     if(!v.pos)return'Select the place of supply';
     if(!v.lines.length)return'Add at least one line';
     for(const l of v.lines){if(!l.item)return'Select an item on every line';if(!(+l.qty>0))return'Quantity must be greater than zero';if(!(+l.rate>=0)||l.rate==='')return'Enter a rate on every line'}
+    if(v.type==='purchase'&&v.tds&&v.tds.sec){
+      if(!secDef(v.tds.sec))return'Unknown TDS section';
+      if(!(+v.tds.amt>=0))return'Enter the TDS amount';
+      if(+v.tds.amt>calcInv(v).total)return'TDS cannot exceed the bill total';
+    }
     if(!skipStock&&!S.company.allowNegStock){
       const n=firstNegative([...S.vouchers.filter(x=>x.id!==v.id),v]);
       if(n)return`Not enough stock: ${n.item} would go to ${n.qty} on ${fmtDate(n.date)}. Record the purchase first, fix the quantity, or allow negative stock in Settings.`;
@@ -356,7 +382,13 @@ function validateVoucher(v,skipStock){
     if(!v.bank)return'Select the bank / cash account';
     const rows=v.rows.filter(r=>r.l||+r.amt);
     if(!rows.length)return'Add at least one row';
-    for(const r of rows){if(!r.l)return'Select a ledger on every row';if(!(+r.amt>0))return'Amounts must be greater than zero';if(r.l===v.bank)return'Account and row ledger cannot be the same'}
+    for(const r of rows){if(!r.l)return'Select a ledger on every row';if(!(+r.amt>0))return'Amounts must be greater than zero';if(r.l===v.bank)return'Account and row ledger cannot be the same';
+      if(v.type==='payment'&&(r.tsec||+r.tamt)){
+        if(!r.tsec)return'Select the TDS section';if(!secDef(r.tsec))return'Unknown TDS section';
+        if(!(+r.tamt>=0)||+r.tamt>+r.amt)return'TDS cannot exceed the payment amount';
+        if(!deducteeOf(r))return'Select the deductee for the TDS row';
+      }
+      if(v.type==='receipt'&&r.tdsr!==undefined&&r.tdsr!==''&&!(+r.tdsr>=0))return'TDS amount is invalid';}
     v.rows=rows;
   }else if(T.kind==='contra'){
     if(!v.from||!v.to)return'Select both accounts';if(v.from===v.to)return'From and To must differ';if(!(+v.amt>0))return'Enter an amount'
@@ -426,9 +458,9 @@ function utilise(o,i){
 /* ============================================================
    UI state, router
    ============================================================ */
-const ui={page:'dashboard',rep:'daybook',gst:'gstr1',from:'',to:'',q:'',tf:'',repLedger:'',gstm:''};
+const ui={page:'dashboard',rep:'daybook',gst:'gstr1',from:'',to:'',q:'',tf:'',repLedger:'',gstm:'',tds:'register',tdsq:'',secDraft:null};
 const NAV=[['dashboard','Dashboard','◧'],['sales','Sales','↗'],['purchases','Purchases','↙'],['banking','Banking','▣'],['journal','Journal','✎'],
-  ['parties','Customers & Vendors','☺'],['items','Items & Inventory','▤'],['ledgers','Chart of Accounts','☰'],['reports','Reports','▥'],['gst','GST','%'],['settings','Settings','⚙']];
+  ['parties','Customers & Vendors','☺'],['items','Items & Inventory','▤'],['ledgers','Chart of Accounts','☰'],['reports','Reports','▥'],['gst','GST','%'],['tds','TDS','⌗'],['settings','Settings','⚙']];
 function setPeriod(){ui.from=S.company.fyStart;ui.to=fyEnd()}
 function go(p){ui.page=p;ui.q='';ui.tf='';location.hash='p-'+p;render()}
 function render(){
@@ -465,6 +497,7 @@ pages.dashboard=function(){
   const stock=stockVal(stockAsOf(end));
   const pl=plReport(fs,end);
   const outT=sum(['ocgst','osgst','oigst'],id=>-closing(id,end)),inT=sum(['icgst','isgst','iigst'],id=>closing(id,end));
+  const tdsOut=sum(S.ledgers.filter(l=>isTdsLedger(l)),l=>-closing(l.id,end)),tdsOver=tdsDueRows().filter(r=>r.status==='Overdue').length;
   // monthly chart
   const months=[];const d0=new Date(fs+'T00:00:00');
   for(let i=0;i<12;i++){const d=new Date(d0.getFullYear(),d0.getMonth()+i,1);months.push({k:d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0'),n:d.toLocaleString('en',{month:'short'}),s:0,p:0})}
@@ -487,6 +520,7 @@ pages.dashboard=function(){
     <div class="kpi"><div class="l">Sales (net)</div><div class="v">${money0(pl.tSales)}</div><div class="s">Excl. GST, this FY</div></div>
     <div class="kpi"><div class="l">Net Profit</div><div class="v ${pl.net<0?'neg':''}">${money0(pl.net)}</div><div class="s">Gross profit ₹${fmt0(pl.gp)}</div></div>
     <div class="kpi"><div class="l">GST Position</div><div class="v">₹${fmt0(Math.abs(outT-inT))}</div><div class="s">${outT>=inT?'Net payable (output − input)':'Net input credit available'}</div></div>
+    <div class="kpi"><div class="l">TDS Payable</div><div class="v ${tdsOver?'neg':''}">${money0(tdsOut)}</div><div class="s">${tdsOver?tdsOver+' deposit(s) overdue':'Nothing overdue'}</div></div>
   </div>
   <div class="grid two">
    <div class="card"><h3>Sales vs Purchases</h3>${chart}</div>
@@ -530,9 +564,9 @@ pages.parties=function(){
   ps.sort((a,b)=>a.name.localeCompare(b.name));
   return window._hd('Customers & Vendors',`<button class="btn p" data-act="newP" data-t="customer">+ Customer</button><button class="btn" data-act="newP" data-t="vendor">+ Vendor</button>`)+
   `<div class="card"><div class="bar">${searchBox('Search name, GSTIN, phone')}<select data-ui="tf"><option value="">All</option><option value="customer"${ui.tf==='customer'?' selected':''}>Customers</option><option value="vendor"${ui.tf==='vendor'?' selected':''}>Vendors</option></select></div>
-  ${ps.length?`<div class="scroll"><table><thead><tr><th>Name</th><th>Type</th><th>GSTIN</th><th>State</th><th>Contact</th><th class="n">Balance (₹)</th></tr></thead><tbody>
+  ${ps.length?`<div class="scroll"><table><thead><tr><th>Name</th><th>Type</th><th>GSTIN</th><th>PAN</th><th>State</th><th>Contact</th><th class="n">Balance (₹)</th></tr></thead><tbody>
   ${ps.map(p=>{const b=closing(plId(p.id),end);const rec=p.type==='customer';const amt=rec?b:-b;
-   return`<tr class="click" data-act="editP" data-id="${p.id}"><td><b>${esc(p.name)}</b></td><td><span class="pill ${rec?'':'warn'}">${rec?'Customer':'Vendor'}</span></td><td>${esc(p.gstin||'—')}</td><td>${esc(STATES[p.state]||'')}</td><td>${esc(p.phone||'')} ${esc(p.email||'')}</td><td class="n ${amt<0?'neg':''}">${fmt(amt)} <span class="mute">${Math.abs(amt)<0.005?'':amt>0?(rec?'to receive':'to pay'):'advance'}</span></td></tr>`}).join('')}</tbody></table></div>`:'<div class="empty">No parties yet. Add your first customer or vendor.</div>'}</div>`;
+   return`<tr class="click" data-act="editP" data-id="${p.id}"><td><b>${esc(p.name)}</b></td><td><span class="pill ${rec?'':'warn'}">${rec?'Customer':'Vendor'}</span></td><td>${esc(p.gstin||'—')}</td><td>${p.pan?esc(p.pan):'<span class="mute">—</span>'}</td><td>${esc(STATES[p.state]||'')}</td><td>${esc(p.phone||'')} ${esc(p.email||'')}</td><td class="n ${amt<0?'neg':''}">${fmt(amt)} <span class="mute">${Math.abs(amt)<0.005?'':amt>0?(rec?'to receive':'to pay'):'advance'}</span></td></tr>`}).join('')}</tbody></table></div>`:'<div class="empty">No parties yet. Add your first customer or vendor.</div>'}</div>`;
 };
 
 /* ---------- Items ---------- */
@@ -732,10 +766,15 @@ function openInv(type,v){
   const T=TYPES[type];
   const d=v?clone(v):{id:uid(),type,no:peekNo(type),date:clampDate(today()),narr:'',party:'',pos:S.company.state,ref:'',lines:[{item:'',hsn:'',unit:'',qty:1,rate:'',disc:0,gst:18}]};
   d.isNew=!v;
+  if(type==='purchase'){d.tds=v&&v.tds?{...v.tds,manual:true,baseManual:true}:{sec:'',base:'',rate:0,amt:'',manual:false,baseManual:false}}else delete d.tds;
   F={d,kind:'inv',on:(t,ch)=>{
     const k=t.dataset.k;
     if(ch&&k==='party'){const p=party(d.party);if(p)d.pos=p.state||d.pos;$('#f-pos').value=d.pos}
     if(ch&&k==='item'&&t.dataset.g==='lines'){const l=d.lines[+t.dataset.i],it=item(l.item);if(it){l.hsn=it.hsn||'';l.unit=it.unit||'';l.gst=+it.gst;l.rate=(type==='purchase'||type==='debitnote')?(+it.pp||0):(+it.sp||0);if(!l.qty)l.qty=1}renderLines()}
+    if(d.tds){
+      if(t.dataset.o==='tds'){if(k==='amt')d.tds.manual=true;else if(k==='base'){d.tds.baseManual=true;d.tds.manual=false}else if(k==='sec'){d.tds.manual=false;d.tds.baseManual=false}}
+      else if(ch&&k==='party'){const pp=party(d.party);if(pp&&pp.tdsSec&&!d.tds.sec){d.tds.sec=pp.tdsSec;const e=$('#tds-sec');if(e)e.value=pp.tdsSec}d.tds.manual=false}
+    }
     refreshTot();
   }};
   const pOpts=S.parties.filter(p=>p.type===T.party).sort((a,b)=>a.name.localeCompare(b.name)).map(p=>[p.id,p.name]);
@@ -749,6 +788,7 @@ function openInv(type,v){
    </div>
    <div class="scroll" style="max-height:340px"><table class="lines"><thead><tr><th style="min-width:200px">Item</th><th>HSN/SAC</th><th style="width:80px">Qty</th><th style="width:110px">Rate (₹)</th><th style="width:70px">Disc %</th><th style="width:80px">GST %</th><th class="n" style="width:110px">Amount</th><th></th></tr></thead><tbody id="lines"></tbody></table></div>
    <div class="bar" style="margin-top:8px"><button class="btn sm" data-act="addLine">+ Add line</button><span class="sp"></span><span class="note" id="f-note"></span></div>
+   ${type==='purchase'?tdsBlock(d):''}
    <div class="fg" style="margin-top:10px"><div>${`<label class="f">Narration / notes</label><textarea data-k="narr" rows="2">${esc(d.narr||'')}</textarea>`}</div><div class="totbox" id="tot"></div></div>
    <div class="acts">${v?`<button class="btn d" data-act="delV" data-id="${v.id}" style="margin-right:auto">Delete</button><button class="btn" data-act="printV" data-id="${v.id}">Print</button>`:''}<button class="btn" data-act="close">Cancel</button><button class="btn p" data-act="saveV">Save</button></div>`,true);
   renderLines();refreshTot();
@@ -770,11 +810,13 @@ function refreshTot(){
   const d=F.d;if(F.kind==='inv'){
     const c=calcInv(d);
     c.lines.forEach((l,i)=>{const e=$('#la'+i);if(e)e.textContent=fmt(l.amt)});
+    refreshTds(c);
     const T=TYPES[d.type];
     $('#tot').innerHTML=`<div><span>Taxable value</span><span>${fmt(c.taxable)}</span></div>
      ${c.intra?`<div><span>CGST</span><span>${fmt(c.cg)}</span></div><div><span>SGST</span><span>${fmt(c.sg)}</span></div>`:`<div><span>IGST</span><span>${fmt(c.ig)}</span></div>`}
      ${Math.abs(c.ro)>0.004?`<div><span>Round off</span><span>${fmt(c.ro)}</span></div>`:''}
-     <div class="g"><span>Total</span><span>₹ ${fmt(c.total)}</span></div>`;
+     <div class="g"><span>Total</span><span>₹ ${fmt(c.total)}</span></div>
+     ${d.tds&&d.tds.sec&&+d.tds.amt>0?`<div><span>Less: TDS (${esc(d.tds.sec)})</span><span>− ${fmt(+d.tds.amt)}</span></div><div class="g"><span>Net payable to vendor</span><span>₹ ${fmt(c.total-(+d.tds.amt))}</span></div>`:''}`;
     const warn=[];
     if(d.type==='sales'){const st=stockAsOf(d.date||fyEnd());d.lines.forEach(l=>{const s=st[l.item];if(s){let q=+l.qty||0;if(!d.isNew){const old=S.vouchers.find(x=>x.id===d.id);if(old&&old.lines)old.lines.filter(o=>o.item===l.item).forEach(o=>q-=+o.qty)}if(q>s.qty)warn.push((item(l.item)||{}).name+': only '+s.qty+' in stock')}})}
     $('#f-note').innerHTML=(c.intra?'Intra-state supply → CGST + SGST':'Inter-state supply → IGST')+(warn.length?` · <span class="neg">⚠ ${esc(warn.join('; '))}</span>`:'');
@@ -793,22 +835,42 @@ function openCash(type,v){
   if(T.kind==='contra')return openContra(v);
   if(T.kind==='journal')return openJournal(v);
   const d=v?clone(v):{id:uid(),type,no:peekNo(type),date:clampDate(today()),narr:'',bank:'bank',rows:[{l:'',amt:''}]};
-  F={d,kind:'cash',on:()=>refreshTot()};
+  if(v)d.rows.forEach(r=>{if(+r.tamt>0)r.tmanual=true});
+  F={d,kind:'cash',on:(t,ch)=>{
+    if(t.dataset.g==='rows'&&type==='payment'){
+      const i=+t.dataset.i,r=d.rows[i],k=t.dataset.k;
+      if(k==='tamt')r.tmanual=true;
+      if(ch&&k==='l'){const pp=party((led(r.l)||{}).partyId);if(pp&&pp.tdsSec&&!r.tsec)r.tsec=pp.tdsSec;r.tmanual=false}
+      if(ch&&(k==='tsec'||k==='tded'))r.tmanual=false;
+      if(k!=='tamt')rowTds(r);
+      if(ch&&(k==='l'||k==='tsec'||k==='tded'))renderRows();
+      else if(k!=='tamt'){const e=$('#ta'+i);if(e&&e!==document.activeElement)e.value=r.tamt}
+    }
+    refreshTot();
+  }};
   const rec=type==='receipt';
   openModal(modalHd((v?'Edit ':'New ')+T.label)+
    `<div class="fg">${field('Date',`<input type="date" data-k="date" value="${d.date}" min="${S.company.fyStart}" max="${fyEnd()}">`)}
      ${field(T.label+' no.',`<input data-k="no" value="${esc(d.no)}">`)}
      ${field(rec?'Received in (bank / cash)':'Paid from (bank / cash)',`<select data-k="bank">${ledgerOpts(d.bank,l=>l.group==='Bank Accounts'||l.group==='Cash-in-Hand')}</select>`)}</div>
-   <table class="lines"><thead><tr><th>${rec?'Received from (ledger)':'Paid to (ledger)'}</th><th style="width:150px">Amount (₹)</th><th></th></tr></thead><tbody id="lines"></tbody></table>
+   <table class="lines"><thead><tr><th>${rec?'Received from (ledger)':'Paid to (ledger)'}</th>${rec?'<th style="width:150px">Amount received (₹)</th><th style="width:190px">TDS deducted by customer (₹)</th>':'<th style="width:130px">Gross amount (₹)</th><th style="width:150px">TDS section</th><th style="width:180px">Deductee</th><th style="width:110px">TDS (₹)</th>'}<th></th></tr></thead><tbody id="lines"></tbody></table>
    <div class="bar" style="margin-top:8px"><button class="btn sm" data-act="addRow">+ Add row</button><span class="note">Pick a customer/vendor ledger to settle their balance, or an income/expense ledger to book it directly.</span></div>
    <div class="fg"><div><label class="f">Narration</label><textarea data-k="narr" rows="2">${esc(d.narr||'')}</textarea></div><div class="totbox" id="tot"></div></div>
-   <div class="acts">${v?`<button class="btn d" data-act="delV" data-id="${v.id}" style="margin-right:auto">Delete</button>`:''}<button class="btn" data-act="close">Cancel</button><button class="btn p" data-act="saveV">Save</button></div>`);
+   <div class="acts">${v?`<button class="btn d" data-act="delV" data-id="${v.id}" style="margin-right:auto">Delete</button>`:''}<button class="btn" data-act="close">Cancel</button><button class="btn p" data-act="saveV">Save</button></div>`,true);
   renderRows();refreshTot();
 }
 function renderRows(){
   const d=F.d;
   if(F.kind==='cash'){
-    $('#lines').innerHTML=d.rows.map((r,i)=>`<tr><td><select data-g="rows" data-i="${i}" data-k="l"><option value="">— select ledger —</option>${ledgerOpts(r.l,l=>l.id!==d.bank)}</select></td><td><input type="number" min="0" step="any" data-g="rows" data-i="${i}" data-k="amt" value="${r.amt}"></td><td><button class="btn sm d" data-act="rmRow" data-i="${i}">✕</button></td></tr>`).join('');
+    const rec=d.type==='receipt';
+    const secOpts=sel=>'<option value="">No TDS</option>'+S.tds.sections.map(x=>`<option value="${esc(x.code)}"${x.code===sel?' selected':''}>${esc(x.code)}</option>`).join('');
+    const parOpts=sel=>'<option value="">— deductee —</option>'+S.parties.slice().sort((a,b)=>a.name.localeCompare(b.name)).map(x=>`<option value="${x.id}"${x.id===sel?' selected':''}>${esc(x.name)}</option>`).join('');
+    $('#lines').innerHTML=d.rows.map((r,i)=>{
+      const lg=led(r.l)||{},isP=!!lg.partyId;
+      const led_=`<td><select data-g="rows" data-i="${i}" data-k="l"><option value="">— select ledger —</option>${ledgerOpts(r.l,l=>l.id!==d.bank)}</select></td><td><input type="number" min="0" step="any" data-g="rows" data-i="${i}" data-k="amt" value="${r.amt}"></td>`;
+      if(rec)return`<tr>${led_}<td><input type="number" min="0" step="any" data-g="rows" data-i="${i}" data-k="tdsr" value="${r.tdsr||''}"></td><td><button class="btn sm d" data-act="rmRow" data-i="${i}">✕</button></td></tr>`;
+      const ded=r.tsec?(isP?`<span class="mute">${esc(lg.name)}</span>`:`<select data-g="rows" data-i="${i}" data-k="tded">${parOpts(r.tded)}</select>`):'';
+      return`<tr>${led_}<td><select data-g="rows" data-i="${i}" data-k="tsec">${secOpts(r.tsec)}</select></td><td>${ded}</td><td><input id="ta${i}" type="number" min="0" step="any" data-g="rows" data-i="${i}" data-k="tamt" value="${r.tsec?(r.tamt===undefined?'':r.tamt):''}"${r.tsec?'':' disabled'}></td><td><button class="btn sm d" data-act="rmRow" data-i="${i}">✕</button></td></tr>`}).join('');
   }else{
     $('#lines').innerHTML=d.rows.map((r,i)=>`<tr><td><select data-g="rows" data-i="${i}" data-k="l"><option value="">— select ledger —</option>${ledgerOpts(r.l)}</select></td><td><input type="number" min="0" step="any" data-g="rows" data-i="${i}" data-k="dr" value="${r.dr||''}"></td><td><input type="number" min="0" step="any" data-g="rows" data-i="${i}" data-k="cr" value="${r.cr||''}"></td><td><button class="btn sm d" data-act="rmRow" data-i="${i}">✕</button></td></tr>`).join('');
   }
@@ -839,14 +901,18 @@ function openVoucher(type,v){const k=TYPES[type].kind;k==='inv'?openInv(type,v):
 
 /* ---------- Party / item / ledger forms ---------- */
 function openParty(type,id){
-  const p=id?party(id):{id:uid(),type,name:'',gstin:'',state:S.company.state,phone:'',email:'',address:'',open:0};
+  const p=id?{pan:'',dtype:'oth',tdsSec:'',...party(id)}:{id:uid(),type,name:'',gstin:'',state:S.company.state,phone:'',email:'',address:'',open:0,pan:'',dtype:'oth',tdsSec:''};
   const used=id&&usedLedger(plId(id));
-  F={d:clone(p),kind:'party',on:(t,ch)=>{if(t.dataset.k==='gstin'){const g=t.value.toUpperCase().trim();F.d.gstin=g;if(ch&&GSTIN_RE.test(g)&&STATES[g.slice(0,2)]){F.d.state=g.slice(0,2);$('#f-state').value=F.d.state}}}};
+  F={d:clone(p),kind:'party',on:(t,ch)=>{if(t.dataset.k==='gstin'){const g=t.value.toUpperCase().trim();F.d.gstin=g;if(ch&&GSTIN_RE.test(g)&&STATES[g.slice(0,2)]){F.d.state=g.slice(0,2);$('#f-state').value=F.d.state;if(!F.d.pan){F.d.pan=g.slice(2,12);$('#f-pan').value=F.d.pan;F.d.dtype='PH'.includes(F.d.pan[3])?'ind':'oth';$('#f-dtype').value=F.d.dtype}}}
+    if(t.dataset.k==='pan'){const v=t.value.toUpperCase().trim();F.d.pan=v;if(PAN_RE.test(v)){F.d.dtype='PH'.includes(v[3])?'ind':'oth';$('#f-dtype').value=F.d.dtype}}}};
   openModal(modalHd((id?'Edit ':'New ')+(p.type==='customer'?'Customer':'Vendor'))+
    `<div class="fg">${field('Name *',`<input data-k="name" value="${esc(p.name)}">`)}
     ${field('Type',`<select data-k="type"><option value="customer"${p.type==='customer'?' selected':''}>Customer</option><option value="vendor"${p.type==='vendor'?' selected':''}>Vendor</option></select>`)}
     ${field('GSTIN (blank if unregistered)',`<input data-k="gstin" value="${esc(p.gstin||'')}" maxlength="15" style="text-transform:uppercase">`)}
     ${field('State / place of supply',`<select id="f-state" data-k="state">${stateOpts(p.state)}</select>`)}
+    ${field('PAN (needed for TDS)',`<input id="f-pan" data-k="pan" value="${esc(p.pan||'')}" maxlength="10" style="text-transform:uppercase" placeholder="ABCDE1234F">`)}
+    ${field('Deductee type (sets TDS rate)',`<select id="f-dtype" data-k="dtype"><option value="oth"${p.dtype!=='ind'?' selected':''}>Company / firm / other</option><option value="ind"${p.dtype==='ind'?' selected':''}>Individual / HUF</option></select>`)}
+    ${field('Default TDS section',`<select data-k="tdsSec"><option value="">None</option>${S.tds.sections.map(x=>`<option value="${esc(x.code)}"${x.code===p.tdsSec?' selected':''}>${esc(x.code)} — ${esc(x.name)}</option>`).join('')}</select>`)}
     ${field('Phone',`<input data-k="phone" value="${esc(p.phone||'')}">`)}${field('Email',`<input data-k="email" value="${esc(p.email||'')}">`)}
     ${field('Opening balance (₹) — receivable for customers / payable for vendors',`<input type="number" min="0" step="any" data-k="open" value="${p.open||0}">`)}</div>
    <div><label class="f">Address</label><textarea data-k="address" rows="2">${esc(p.address||'')}</textarea></div>
@@ -901,6 +967,168 @@ function printView(id){
 /* ============================================================
    Sample data
    ============================================================ */
+/* ============================================================
+   TDS (tax deducted at source)
+   ============================================================ */
+const secDef=c=>S.tds.sections.find(s=>s.code===c);
+const tdsLid=c=>{const l=S.ledgers.find(x=>x.name==='TDS Payable - '+c);return l?l.id:'tds_'+String(c).replace(/[^A-Za-z0-9]/g,'')};
+function sysLedger(id,name,group){if(!led(id))S.ledgers.push({id,name,group,opening:0,sys:true});return id}
+const tdsLedger=c=>sysLedger(tdsLid(c),'TDS Payable - '+c,'Duties & Taxes');
+const isTdsLedger=l=>l.name.startsWith('TDS Payable - ');
+const deducteeOf=r=>(led(r.l)||{}).partyId||r.tded||'';
+function migrate(){
+  if(!S.tds)S.tds={sections:clone(TDS_DEFAULT),noPanRate:20};
+  if(!led('tdsrec'))S.ledgers.push({id:'tdsrec',name:'TDS Receivable',group:'Current Assets',opening:0,sys:true});
+}
+// Section 206AA: no PAN → higher of the normal rate and the no-PAN rate
+function tdsRate(p,s){const base=(p&&p.dtype==='ind')?s.rInd:s.rOth;return(p&&p.pan)?base:Math.max(base,+S.tds.noPanRate||20)}
+function tdsRecords(){
+  const out=[];
+  S.vouchers.forEach(v=>(v.tdsList||[]).forEach(t=>out.push({...t,vid:v.id,date:v.date,vno:v.no,vtype:v.type,ts:v.ts})));
+  return out.sort((a,b)=>a.date<b.date?-1:a.date>b.date?1:a.ts-b.ts);
+}
+// Suggested deduction. Once the threshold is crossed, TDS is caught up on the whole cumulative amount (or on the excess, for 194Q).
+function tdsSuggest(pid,sec,base,date,exId){
+  const s=secDef(sec),p=party(pid);
+  if(!s)return{rate:0,amt:0,note:'Unknown section'};
+  if(!p)return{rate:0,amt:0,note:'Select the party first'};
+  const rate=tdsRate(p,s);
+  const hist=tdsRecords().filter(r=>r.party===pid&&r.sec===sec&&r.vid!==exId);
+  const cumBase=r2(sum(hist,r=>r.base)+(+base||0)),cumTds=sum(hist,r=>r.amt);
+  const thr=+s.annual||0,sing=+s.single||0;
+  let amt=0,note='';
+  if(s.onExcess){
+    amt=Math.max(0,cumBase-thr)*rate/100-cumTds;
+    note=cumBase<=thr?`Cumulative ₹${fmt(cumBase)} is within the ₹${fmt(thr)} limit — no TDS yet`:`TDS on the amount above ₹${fmt(thr)}`;
+  }else{
+    const crossed=(thr>0&&cumBase>thr)||(sing>0&&(+base||0)>sing)||(!thr&&!sing);
+    if(crossed){amt=cumBase*rate/100-cumTds;note=`Threshold crossed (cumulative ₹${fmt(cumBase)}) — TDS caught up on the full amount`}
+    else note=`Below threshold: cumulative ₹${fmt(cumBase)} of ₹${fmt(thr)}${sing?` (single payment limit ₹${fmt(sing)})`:''} — no TDS yet`;
+  }
+  amt=Math.round(Math.max(0,amt));
+  if(!p.pan)note+=` · PAN missing: rate raised to ${rate}% (s.206AA)`;
+  return{rate,amt,note,cumBase};
+}
+function rowTds(r){
+  const ded=deducteeOf(r);
+  if(!r.tsec||!ded||!(+r.amt>0)){r.trate=0;if(!r.tmanual)r.tamt=r.tsec?0:'';return}
+  const s=tdsSuggest(ded,r.tsec,+r.amt,F.d.date,F.d.id);r.trate=s.rate;if(!r.tmanual)r.tamt=s.amt;
+}
+function tdsBlock(d){
+  return`<div class="card" style="margin:10px 0 0;padding:10px 12px"><div class="bar" style="margin-bottom:6px"><b>TDS on this bill</b><span class="mute">optional — deducted from the amount payable to the vendor</span><span class="sp"></span><button class="btn sm" data-act="tdsAuto">Recalculate</button></div>
+  <div class="fg"><div><label class="f">Section</label><select id="tds-sec" data-o="tds" data-k="sec"><option value="">No TDS</option>${S.tds.sections.map(x=>`<option value="${esc(x.code)}"${x.code===d.tds.sec?' selected':''}>${esc(x.code)} — ${esc(x.name)}</option>`).join('')}</select></div>
+  <div><label class="f">TDS base (₹) — excl. GST</label><input id="tds-base" type="number" min="0" step="any" data-o="tds" data-k="base" value="${d.tds.base}"></div>
+  <div><label class="f">Rate %</label><input id="tds-rate" readonly value="${d.tds.rate||''}"></div>
+  <div><label class="f">TDS amount (₹)</label><input id="tds-amt" type="number" min="0" step="any" data-o="tds" data-k="amt" value="${d.tds.amt}"></div></div>
+  <div class="note" id="tds-note"></div></div>`;
+}
+function refreshTds(c){
+  const d=F.d;if(!d.tds)return;
+  const setV=(id,v)=>{const e=$('#'+id);if(e&&e!==document.activeElement)e.value=v};
+  const note=$('#tds-note');
+  if(!d.tds.sec){d.tds.amt='';d.tds.rate=0;d.tds.base='';setV('tds-base','');setV('tds-amt','');setV('tds-rate','');if(note)note.textContent='';return}
+  const base=d.tds.baseManual&&d.tds.base!==''?+d.tds.base:c.taxable;
+  const s=tdsSuggest(d.party,d.tds.sec,base,d.date,d.id);
+  d.tds.rate=s.rate;
+  if(!d.tds.baseManual){d.tds.base=base;setV('tds-base',base)}
+  if(!d.tds.manual){d.tds.amt=s.amt;setV('tds-amt',s.amt)}
+  setV('tds-rate',s.rate);
+  if(note)note.textContent=s.note+(d.tds.manual?' · amount edited manually (use Recalculate to reset)':'');
+}
+// Deposit due date: 7th of the next month (30 April for March deductions)
+const tdsDueDate=m=>{const[y,mo]=m.split('-').map(Number);return mo===3?`${y}-04-30`:mo===12?`${y+1}-01-07`:`${y}-${String(mo+1).padStart(2,'0')}-07`};
+function tdsDueRows(){
+  const recs=tdsRecords().filter(r=>r.amt>0),out=[];
+  [...new Set(recs.map(r=>r.sec))].forEach(sec=>{
+    let dep=sum(idx()[tdsLid(sec)]||[],e=>e.dr);const months={};
+    recs.filter(r=>r.sec===sec).forEach(r=>{const m=r.date.slice(0,7);months[m]=(months[m]||0)+r.amt});
+    Object.keys(months).sort().forEach(m=>{
+      const ded=r2(months[m]),alloc=Math.min(ded,dep);dep=r2(dep-alloc);const bal=r2(ded-alloc),due=tdsDueDate(m);
+      out.push({sec,month:m,ded,paid:alloc,bal,due,status:bal<0.5?'Paid':(today()>due?'Overdue':'Due')});
+    });
+  });
+  return out.sort((a,b)=>a.due<b.due?-1:a.due>b.due?1:a.sec.localeCompare(b.sec));
+}
+function quarters(){
+  const fs=S.company.fyStart,y=+fs.slice(0,4),m=+fs.slice(5,7);
+  const dueFor=en=>{const mm=+en.slice(5,7),yy=+en.slice(0,4);return mm===6?yy+'-07-31':mm===9?yy+'-10-31':mm===12?(yy+1)+'-01-31':mm===3?yy+'-05-31':''};
+  return[0,1,2,3].map(q=>{const st=new Date(y,m-1+q*3,1),en=new Date(y,m-1+q*3+3,0);return{k:'Q'+(q+1),from:iso(st),to:iso(en),due:dueFor(iso(en))}});
+}
+const pName=id=>(party(id)||{}).name||'—';
+const panCell=id=>{const p=party(id);return p&&p.pan?esc(p.pan):'<span class="pill bad">PAN missing</span>'};
+const TDSTABS=[['register','Deduction register'],['q','Quarterly return (26Q)'],['dep','Deposits & challans'],['track','Threshold tracker'],['rec','TDS receivable'],['sec','Sections & rates']];
+pages.tds=function(){
+  const tabs=`<div class="tabs noprint">${TDSTABS.map(([k,t])=>`<a class="${ui.tds===k?'on':''}" data-tds="${k}">${t}</a>`).join('')}</div>`;
+  return window._hd('TDS',`<span class="noprint"><button class="btn p" data-act="newChallan">+ Record challan payment</button></span>`)+tabs+tdsBody();
+};
+function tdsBody(){
+  const f=ui.from,t=ui.to;
+  const note='<div class="note">TDS rates and thresholds are editable defaults (Sections &amp; rates tab) — confirm them against the current Income-tax Act and CBDT notifications before filing.</div>';
+  switch(ui.tds){
+  case 'register':{
+    const rs=tdsRecords().filter(r=>r.date>=f&&r.date<=t);
+    return`<div class="card">${dateBar('<button class="btn sm" data-act="csvTdsReg">Export CSV</button>')}${rs.length?`<div class="scroll"><table><thead><tr><th>Date</th><th>Voucher</th><th>Deductee</th><th>PAN</th><th>Section</th><th class="n">Amount paid / credited</th><th class="n">Rate %</th><th class="n">TDS deducted</th></tr></thead><tbody>
+    ${rs.map(r=>`<tr class="click" data-act="editV" data-id="${r.vid}"><td>${fmtDate(r.date)}</td><td>${TYPES[r.vtype].label} ${esc(r.vno)}</td><td>${esc(pName(r.party))}</td><td>${panCell(r.party)}</td><td>${esc(r.sec)}</td><td class="n">${fmt(r.base)}</td><td class="n">${r.rate}</td><td class="n">${r.amt?fmt(r.amt):'<span class="mute">below threshold</span>'}</td></tr>`).join('')}
+    <tr class="tot"><td colspan="5">${rs.length} entries</td><td class="n">${fmt(sum(rs,r=>r.base))}</td><td></td><td class="n">${fmt(sum(rs,r=>r.amt))}</td></tr></tbody></table></div>`:'<div class="empty">No TDS entries in this period. Choose a TDS section on a purchase bill or a payment voucher.</div>'}${note}</div>`}
+  case 'q':{
+    const Q=quarters(),cur=Q.find(x=>today()>=x.from&&today()<=x.to)||Q[Q.length-1],q=Q.find(x=>x.k===ui.tdsq)||cur;
+    const all=tdsRecords().filter(r=>r.date>=q.from&&r.date<=q.to),rs=all.filter(r=>r.amt>0);
+    const g={};rs.forEach(r=>{const k=r.party+'|'+r.sec,o=g[k]||(g[k]={party:r.party,sec:r.sec,n:0,base:0,amt:0});o.n++;o.base+=r.base;o.amt+=r.amt});
+    const rows=Object.values(g).sort((a,b)=>pName(a.party).localeCompare(pName(b.party)));
+    const missing=[...new Set(all.filter(r=>!(party(r.party)||{}).pan).map(r=>pName(r.party)))];
+    const dr=tdsDueRows().filter(r=>r.month>=q.from.slice(0,7)&&r.month<=q.to.slice(0,7));
+    const ded=sum(dr,r=>r.ded),dep=sum(dr,r=>r.paid),bal=sum(dr,r=>r.bal);
+    return`<div class="card"><div class="bar"><select data-ui="tdsq">${Q.map(x=>`<option value="${x.k}"${x.k===q.k?' selected':''}>${x.k} · ${fmtDate(x.from)} – ${fmtDate(x.to)}</option>`).join('')}</select><span class="mute">Form 26Q for this quarter is due by <b>${q.due?fmtDate(q.due):'—'}</b></span><span class="sp"></span><button class="btn sm" data-act="csvTds26" data-q="${q.k}">Export CSV</button></div>
+    <div class="grid kpis"><div class="kpi"><div class="l">Deducted</div><div class="v">${money0(ded)}</div></div><div class="kpi"><div class="l">Deposited</div><div class="v">${money0(dep)}</div></div><div class="kpi"><div class="l">Not yet deposited</div><div class="v ${bal>0.5?'neg':''}">${money0(bal)}</div></div></div>
+    ${rows.length?`<div class="scroll"><table><thead><tr><th>Deductee</th><th>PAN</th><th>Section</th><th class="n">Entries</th><th class="n">Amount paid / credited</th><th class="n">TDS deducted</th></tr></thead><tbody>${rows.map(r=>`<tr><td>${esc(pName(r.party))}</td><td>${panCell(r.party)}</td><td>${esc(r.sec)}</td><td class="n">${r.n}</td><td class="n">${fmt(r.base)}</td><td class="n">${fmt(r.amt)}</td></tr>`).join('')}<tr class="tot"><td colspan="4">Total</td><td class="n">${fmt(sum(rows,r=>r.base))}</td><td class="n">${fmt(sum(rows,r=>r.amt))}</td></tr></tbody></table></div>`:'<div class="empty">No TDS deducted in this quarter</div>'}
+    <div class="note">${missing.length?`<span class="pill bad">Fix before filing</span> PAN missing for: ${missing.map(esc).join(', ')}. `:'<span class="pill ok">All deductees have a PAN</span> '}${all.length-rs.length?`${all.length-rs.length} entr${all.length-rs.length>1?'ies were':'y was'} below the threshold (no TDS).`:''}</div>${note}</div>`}
+  case 'dep':{
+    const rows=tdsDueRows(),chal=S.vouchers.filter(v=>v.challan).sort((a,b)=>byDate(b,a));
+    const pill=s=>`<span class="pill ${s==='Paid'?'ok':s==='Overdue'?'bad':'warn'}">${s}</span>`;
+    return`<div class="card"><h3>TDS deducted vs deposited</h3>${rows.length?`<div class="scroll"><table><thead><tr><th>Section</th><th>Month of deduction</th><th class="n">Deducted</th><th class="n">Deposited</th><th class="n">Balance</th><th>Due date</th><th>Status</th></tr></thead><tbody>
+    ${rows.map(r=>`<tr><td>${esc(r.sec)}</td><td>${r.month}</td><td class="n">${fmt(r.ded)}</td><td class="n">${fmt(r.paid)}</td><td class="n">${fmt(r.bal)}</td><td>${fmtDate(r.due)}</td><td>${pill(r.status)}</td></tr>`).join('')}
+    <tr class="tot"><td colspan="2">Total</td><td class="n">${fmt(sum(rows,r=>r.ded))}</td><td class="n">${fmt(sum(rows,r=>r.paid))}</td><td class="n">${fmt(sum(rows,r=>r.bal))}</td><td colspan="2"></td></tr></tbody></table></div>`:'<div class="empty">No TDS deducted yet</div>'}
+    <div class="note">Deposits are applied to the oldest month first. Late deposit attracts interest under s.201(1A) (1.5% per month or part of a month) — enter it on the challan screen. Due date is the 7th of the following month (30 April for March).</div></div>
+    <div class="card"><h3>Challans recorded</h3>${chal.length?`<table><thead><tr><th>Date</th><th>BSR code</th><th>Challan no.</th><th class="n">Amount</th></tr></thead><tbody>${chal.map(v=>`<tr class="click" data-act="editV" data-id="${v.id}"><td>${fmtDate(v.date)}</td><td>${esc(v.challan.bsr||'—')}</td><td>${esc(v.challan.no||'—')}</td><td class="n">${fmt(v.amount)}</td></tr>`).join('')}</tbody></table>`:'<div class="empty">No challans recorded yet</div>'}</div>`}
+  case 'track':{
+    const g={};tdsRecords().forEach(r=>{const k=r.party+'|'+r.sec,o=g[k]||(g[k]={party:r.party,sec:r.sec,base:0,amt:0});o.base+=r.base;o.amt+=r.amt});
+    S.parties.filter(p=>p.tdsSec&&secDef(p.tdsSec)&&!g[p.id+'|'+p.tdsSec]).forEach(p=>g[p.id+'|'+p.tdsSec]={party:p.id,sec:p.tdsSec,base:0,amt:0});
+    const rows=Object.values(g).sort((a,b)=>pName(a.party).localeCompare(pName(b.party)));
+    return`<div class="card"><div class="note" style="margin-top:0">Cumulative payments this financial year per vendor and section, against the annual threshold.</div>${rows.length?`<div class="scroll"><table><thead><tr><th>Vendor</th><th>PAN</th><th>Section</th><th class="n">Rate %</th><th class="n">Paid so far</th><th class="n">Threshold</th><th class="n">Headroom</th><th class="n">TDS deducted</th><th>Status</th></tr></thead><tbody>
+    ${rows.map(r=>{const s=secDef(r.sec)||{},thr=+s.annual||0;return`<tr><td>${esc(pName(r.party))}</td><td>${panCell(r.party)}</td><td>${esc(r.sec)}</td><td class="n">${tdsRate(party(r.party),s)}</td><td class="n">${fmt(r.base)}</td><td class="n">${thr?fmt(thr):'—'}</td><td class="n">${thr?fmt(Math.max(0,thr-r.base)):'—'}</td><td class="n">${fmt(r.amt)}</td><td>${r.amt>0?'<span class="pill warn">Deducting</span>':r.base>thr&&thr?'<span class="pill bad">Check: over threshold, no TDS</span>':'<span class="pill ok">Below threshold</span>'}</td></tr>`}).join('')}</tbody></table></div>`:'<div class="empty">Nothing tracked yet. Set a default TDS section on a vendor, or deduct TDS on a bill / payment.</div>'}${note}</div>`}
+  case 'rec':{
+    const m={};S.vouchers.filter(v=>v.type==='receipt').forEach(v=>v.rows.forEach(r=>{if(+r.tdsr>0){const pid=(led(r.l)||{}).partyId||'',k=pid||r.l,o=m[k]||(m[k]={pid,name:pid?pName(pid):(led(r.l)||{}).name,n:0,amt:0});o.n++;o.amt+=+r.tdsr}}));
+    const rows=Object.values(m).sort((a,b)=>a.name.localeCompare(b.name));
+    return`<div class="card"><div class="note" style="margin-top:0">TDS your customers deducted from your receipts. Enter it in the <b>TDS deducted by customer</b> column of a Receipt; it accumulates in the <b>TDS Receivable</b> ledger — match it with Form 26AS / AIS and claim it in your return.</div>
+    ${rows.length?`<table><thead><tr><th>Customer</th><th>PAN</th><th class="n">Receipts</th><th class="n">TDS deducted by customer</th></tr></thead><tbody>${rows.map(r=>`<tr><td>${esc(r.name)}</td><td>${r.pid?panCell(r.pid):'—'}</td><td class="n">${r.n}</td><td class="n">${fmt(r.amt)}</td></tr>`).join('')}<tr class="tot"><td colspan="3">Total</td><td class="n">${fmt(sum(rows,r=>r.amt))}</td></tr></tbody></table>`:'<div class="empty">No customer TDS recorded yet</div>'}
+    <div class="note">TDS Receivable ledger balance: <b>${drcr(closing('tdsrec',fyEnd()))}</b></div></div>`}
+  case 'sec':{
+    const secs=ui.secDraft||S.tds.sections;
+    const inp=(i,f,v,w,t)=>`<input data-sec="${i}" data-f="${f}" ${t?'type="number" min="0" step="any" ':''}value="${esc(v)}" style="width:${w}">`;
+    return`<div class="card"><div class="scroll" style="max-height:none"><table class="lines"><thead><tr><th>Section</th><th>Description</th><th>Rate % individual/HUF</th><th>Rate % others</th><th>Single payment limit (₹)</th><th>Annual limit (₹)</th><th>On excess only</th><th></th></tr></thead><tbody>
+    ${secs.map((x,i)=>`<tr><td>${inp(i,'code',x.code,'90px')}</td><td>${inp(i,'name',x.name,'100%')}</td><td>${inp(i,'rInd',x.rInd,'90px',1)}</td><td>${inp(i,'rOth',x.rOth,'90px',1)}</td><td>${inp(i,'single',x.single,'120px',1)}</td><td>${inp(i,'annual',x.annual,'120px',1)}</td><td><select data-sec="${i}" data-f="onExcess"><option value="0"${!x.onExcess?' selected':''}>No</option><option value="1"${x.onExcess?' selected':''}>Yes</option></select></td><td><button class="btn sm d" data-act="delSec" data-i="${i}">✕</button></td></tr>`).join('')}</tbody></table></div>
+    <div class="bar" style="margin-top:10px"><button class="btn sm" data-act="addSec">+ Add section</button><span class="sp"></span><label class="mute">Rate when PAN is missing (s.206AA) %</label><input id="nopan" type="number" min="0" step="any" value="${S.tds.noPanRate}" style="width:80px"><button class="btn p" data-act="saveSec">Save</button></div>
+    <div class="note">The annual limit is the yearly aggregate below which no TDS is required; once crossed, TDS is caught up on the full amount (for 194Q, only on the excess). These are defaults for convenience — verify against current law, and adjust for lower-deduction certificates or special cases.</div></div>`}
+  }
+}
+function readSecDOM(){
+  const rows={};document.querySelectorAll('[data-sec]').forEach(e=>{(rows[e.dataset.sec]=rows[e.dataset.sec]||{})[e.dataset.f]=e.value});
+  return Object.keys(rows).sort((a,b)=>a-b).map(i=>{const r=rows[i];return{code:(r.code||'').trim(),name:r.name||'',rInd:+r.rInd||0,rOth:+r.rOth||0,single:+r.single||0,annual:+r.annual||0,onExcess:r.onExcess==='1'}});
+}
+function openChallan(){
+  const out={};tdsDueRows().filter(r=>r.bal>=0.5).forEach(r=>out[r.sec]=r2((out[r.sec]||0)+r.bal));
+  const d={id:uid(),no:peekNo('payment'),date:clampDate(today()),bank:'bank',bsr:'',cno:'',int:'',fee:'',amts:{...out}};
+  F={d,kind:'challan',on:()=>{}};
+  const secs=[...new Set([...Object.keys(out),...S.ledgers.filter(isTdsLedger).map(l=>l.name.replace('TDS Payable - ',''))])];
+  openModal(modalHd('Record TDS challan payment')+
+   `<div class="fg">${field('Payment date',`<input type="date" data-k="date" value="${d.date}" min="${S.company.fyStart}" max="${fyEnd()}">`)}${field('Payment voucher no.',`<input data-k="no" value="${esc(d.no)}">`)}
+   ${field('Paid from (bank / cash)',`<select data-k="bank">${ledgerOpts(d.bank,l=>l.group==='Bank Accounts'||l.group==='Cash-in-Hand')}</select>`)}
+   ${field('BSR code (7 digits)',`<input data-k="bsr" value="" maxlength="7" placeholder="0510308">`)}${field('Challan serial no.',`<input data-k="cno" value="" maxlength="5" placeholder="00123">`)}</div>
+   ${secs.length?`<table class="lines"><thead><tr><th>Section</th><th class="n">Outstanding</th><th style="width:160px">Amount deposited (₹)</th></tr></thead><tbody>${secs.map(c=>`<tr><td>${esc(c)}</td><td class="n">${fmt(out[c]||0)}</td><td><input type="number" min="0" step="any" data-o="amts" data-k="${esc(c)}" value="${out[c]||''}"></td></tr>`).join('')}</tbody></table>`:'<div class="empty">No TDS has been deducted yet</div>'}
+   <div class="fg" style="margin-top:10px">${field('Interest on late payment (₹) — s.201(1A)',`<input type="number" min="0" step="any" data-k="int">`)}${field('Late fee / other (₹)',`<input type="number" min="0" step="any" data-k="fee">`)}</div>
+   <div class="acts"><button class="btn" data-act="close">Cancel</button><button class="btn p" data-act="saveChallan">Save challan payment</button></div>`,true);
+}
+
 function loadDemo(){
   const rnd=(()=>{let a=20260401;return()=>{a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}})();
   const ri=(a,b)=>a+Math.floor(rnd()*(b-a+1));
@@ -908,15 +1136,19 @@ function loadDemo(){
   Object.assign(S.company,{name:'Sharma Traders Pvt Ltd (Demo)',gstin:'27AABCS1234F1Z5',state:'27',address:'Plot 14, MIDC Andheri East, Mumbai 400093',terms:'Goods once sold will not be taken back. Subject to Mumbai jurisdiction.',bank:'Demo Bank · A/c 50200012345678 · IFSC DEMO0000123'});
   const items=[['Laptop 15"','8471','NOS',18,52000,44000,10,43000,3],['Wireless Mouse','8471','NOS',18,650,420,100,400,30],['Keyboard','8471','NOS',18,1200,800,60,780,20],['Monitor 24"','8528','NOS',18,12500,9800,15,9700,4],['Printer Paper A4 (ream)','4802','REAM',12,380,290,200,280,50]];
   items.forEach(([name,hsn,unit,gst,sp,pp,oq,or,ro],k)=>S.items.push({id:'it'+k,name,type:'goods',hsn,unit,gst,sp,pp,openQty:oq,openRate:or,reorder:ro}));
+  S.items.push({id:'it8',name:'Installation & site services',type:'service',hsn:'9954',unit:'NOS',gst:18,sp:0,pp:31000,openQty:0,openRate:0,reorder:0});
   S.items.push({id:'it9',name:'Annual Maintenance Contract',type:'service',hsn:'998713',unit:'YRS',gst:18,sp:15000,pp:0,openQty:0,openRate:0,reorder:0});
-  const P=(id,name,type,gstin,state,open,phone)=>saveParty({id,name,type,gstin,state,open,phone,email:'',address:''});
+  const P=(id,name,type,gstin,state,open,phone,pan,dtype,tdsSec)=>saveParty({id,name,type,gstin,state,open,phone,email:'',address:'',pan:pan||'',dtype:dtype||'oth',tdsSec:tdsSec||''});
   P('c1','Apex Solutions Pvt Ltd','customer','27AAACA1111A1Z5','27',120000,'9820000001');
   P('c2','Bluewave Technologies','customer','24AABCB2222B1Z3','24',0,'9820000002');
   P('c3','Cedar Infosystems','customer','29AAECC3333C1Z1','29',0,'9820000003');
   P('c4','Walk-in Customer','customer','','27',0,'');
   P('v1','Digitech Distributors','vendor','27AAFCD4444D1Z7','27',90000,'9820000011');
   P('v2','Global Peripherals','vendor','29AAGCG5555E1Z9','29',0,'9820000012');
-  P('v3','Paper World','vendor','27AAHCP6666F1Z2','27',0,'9820000013');
+  P('v3','Paper World','vendor','27AAHCP6666F1Z2','27',0,'9820000013','AAHCP6666F');
+  P('v4','Priya Consultants','vendor','','27',0,'9820000014','ABCPP1234F','ind','194J(b)');
+  P('v5','Rapid Contractors','vendor','27AAACR5678G1Z4','27',0,'9820000015','AAACR5678G','oth','194C');
+
   // opening balances
   led('bank').opening=500000;led('cash').opening=25000;
   const dr=500000+25000+120000+openingStockVal(),cr=90000;
@@ -929,11 +1161,16 @@ function loadDemo(){
     return commit(newVoucher(type,{date,party:pid,pos:p.state,ref:type==='purchase'?'S-'+ri(1000,9999):'',lines:lines.map(([id,q,rate])=>{const it=item(id);return{item:id,hsn:it.hsn,unit:it.unit,qty:q,rate:rate??(type==='purchase'?it.pp:it.sp),disc:0,gst:it.gst}})}))};
   const cash=(type,m,day,bank,rows,narr)=>{const date=dt(m,day);if(date>T)return;commit(newVoucher(type,{date,bank,rows,narr:narr||''}))};
   const custs=['c1','c2','c3','c4'];
+  const tp=(pid,sec,amt,l,day,narr)=>{const date=dt(m_,day);if(date>T)return;const sg=tdsSuggest(pid,sec,amt,date,null);
+    commit(newVoucher('payment',{date,bank:'bank',narr,rows:[{l,amt,tsec:sec,tded:pid,tamt:sg.amt,trate:sg.rate}]}))};
+  let m_=0;
   for(let m=0;m<=mEnd;m++){
+    m_=m;
     inv('purchase',m,3,'v1',[['it0',ri(3,5)],['it3',ri(1,3)]]);
     inv('purchase',m,6,'v2',[['it1',ri(20,30)],...(m%2===0?[['it2',ri(10,15)]]:[])]);
     if(m%3===0)inv('purchase',m,7,'v3',[['it4',ri(80,120)]]);
     cash('payment',m,5,'bank',[{l:'rent',amt:12000}],'Monthly rent');
+    tp('v4','194J(b)',9000,'misc',12,'Consultancy fees');
     for(let k=0;k<3;k++){
       const c=custs[ri(0,3)];const ls=[['it0',ri(1,2)],['it1',ri(5,12)]];if(rnd()>.5)ls.push(['it3',ri(1,2)]);if(rnd()>.5)ls.push(['it4',ri(10,30)]);if(rnd()>.7)ls.push(['it2',ri(3,8)]);
       const sv=inv('sales',m,[8,14,22][k],c,ls);
@@ -944,8 +1181,14 @@ function loadDemo(){
     if(m===2)inv('debitnote',m,20,'v1',[['it3',1]]);
     // receipts & payments on current balances
     ['c1','c2','c3'].forEach((c,j)=>{const b=closing(plId(c),dt(m,16));if(b>1000&&dt(m,16)<=T){cash('receipt',m,16+j,'bank',[{l:plId(c),amt:Math.round(b*0.85)}])}});
-    ['v1','v2','v3'].forEach((v,j)=>{const b=-closing(plId(v),dt(m,20));if(b>1000&&dt(m,20)<=T){cash('payment',m,20+j,'bank',[{l:plId(v),amt:Math.round(b*0.7)}])}});
-    cash('payment',m,27,'bank',[{l:'salary',amt:28000},{l:'elec',amt:ri(6000,9000)}],'Salaries & electricity');
+    ['v1','v2','v3','v5'].forEach((v,j)=>{const b=-closing(plId(v),dt(m,20));if(b>1000&&dt(m,20)<=T){cash('payment',m,20+j,'bank',[{l:plId(v),amt:Math.round(b*0.7)}])}});
+    cash('payment',m,27,'bank',[{l:'salary',amt:14000},{l:'elec',amt:ri(6000,9000)}],'Salaries & electricity');
+    if(m%3===1){const date=dt(m,10);if(date<=T){const sg=tdsSuggest('v5','194C',31000,date,null);
+      commit(newVoucher('purchase',{date,party:'v5',pos:'27',ref:'RC-'+(m+1),lines:[{item:'it8',hsn:'9954',unit:'NOS',qty:1,rate:31000,disc:0,gst:18}],tds:{sec:'194C',base:31000,rate:sg.rate,amt:sg.amt}}))}}
+    if(m===2)cash('receipt',m,25,'bank',[{l:plId('c3'),amt:5000,tdsr:100}],'Part payment, net of TDS deducted by customer');
+    if(m>=1){const date=dt(m,7),first=dt(m,1);if(date<=T){const rows=[];
+      S.tds.sections.forEach(sc=>{const ded=sum(tdsRecords().filter(r=>r.sec===sc.code&&r.date<first),r=>r.amt),dep=sum(idx()[tdsLid(sc.code)]||[],e=>e.dr),out=r2(ded-dep);if(out>0.5)rows.push({l:tdsLid(sc.code),amt:out})});
+      if(rows.length)commit(newVoucher('payment',{date,bank:'bank',rows,narr:'TDS challan (sample)',challan:{bsr:'0510308',no:String(10000+m),date}}))}}
     if(m%3===0){const date=dt(m,10);if(date<=T)commit(newVoucher('contra',{date,from:'bank',to:'cash',amt:20000,narr:'Cash withdrawn'}))}
   }
   setPeriod();dirty();
@@ -974,7 +1217,7 @@ function tallyMasters(){
       x+=`<COUNTRYNAME>India</COUNTRYNAME><LEDSTATENAME>${xe(STATES[p.state]||'')}</LEDSTATENAME>`;
       if(p.address)x+=`<ADDRESS.LIST TYPE="String">${p.address.split('\n').map(a=>`<ADDRESS>${xe(a)}</ADDRESS>`).join('')}</ADDRESS.LIST>`;
       x+=`<GSTREGISTRATIONTYPE>${p.gstin?'Regular':'Unregistered'}</GSTREGISTRATIONTYPE>`;
-      if(p.gstin)x+=`<PARTYGSTIN>${xe(p.gstin)}</PARTYGSTIN>`;
+      if(p.gstin)x+=`<PARTYGSTIN>${xe(p.gstin)}</PARTYGSTIN>`;if(p.pan)x+=`<INCOMETAXNUMBER>${xe(p.pan)}</INCOMETAXNUMBER>`;
       if(p.phone)x+=`<LEDGERPHONE>${xe(p.phone)}</LEDGERPHONE>`;if(p.email)x+=`<EMAIL>${xe(p.email)}</EMAIL>`;
     }
     m.push(tmsg(x+'</LEDGER>'));
@@ -1043,7 +1286,7 @@ function tallyImport(text){
   const gParent={};all('GROUP').forEach(g=>{const n=nm(g);if(n)gParent[n]=kid(g,'PARENT')});
   const mapGroup=g=>{for(let i=0;g&&i<12;i++){if(GROUPS[g]!==undefined)return g;if(TG[g])return TG[g];g=gParent[g]}return null};
   const mkLedger=(name,group,opening)=>{const l={id:'L_'+uid(),name,group,opening:isPLg(group)?0:r2(opening),sys:false};S.ledgers.push(l);lm[name.toLowerCase()]=l.id;return l.id};
-  const mkParty=(name,type,o={})=>{const id=uid();saveParty({id,name,type,gstin:o.gstin||'',state:o.state||S.company.state,phone:'',email:'',address:o.address||'',open:o.open||0});lm[name.toLowerCase()]=plId(id);L.parties++;return plId(id)};
+  const mkParty=(name,type,o={})=>{const id=uid();saveParty({id,name,type,pan:o.pan||'',dtype:(o.pan&&'PH'.includes(o.pan[3]))?'ind':'oth',tdsSec:'',gstin:o.gstin||'',state:o.state||S.company.state,phone:'',email:'',address:o.address||'',open:o.open||0});lm[name.toLowerCase()]=plId(id);L.parties++;return plId(id)};
   const ensure=name=>{let id=getL(name);if(id)return id;
     const g=/gst|tax|tds|tcs|cess/i.test(name)?'Duties & Taxes':/round/i.test(name)?'Indirect Expenses':/sale/i.test(name)?'Sales Accounts':/purchase/i.test(name)?'Purchase Accounts':/bank/i.test(name)?'Bank Accounts':/cash/i.test(name)?'Cash-in-Hand':'Indirect Expenses';
     L.auto.push(name+' → '+g);return mkLedger(name,g,0)};
@@ -1063,7 +1306,7 @@ function tallyImport(text){
       const type=grp==='Sundry Debtors'?'customer':'vendor';
       let gstin=(kid(el,'PARTYGSTIN')||((el.getElementsByTagName('GSTIN')[0]||{textContent:''}).textContent)).trim().toUpperCase();if(!GSTIN_RE.test(gstin))gstin='';
       const addr=[...el.getElementsByTagName('ADDRESS')].map(a=>a.textContent.trim()).filter(Boolean).join('\n');
-      mkParty(name,type,{gstin,state:stateOf(gstin,kid(el,'LEDSTATENAME')),address:addr,open:type==='customer'?-ob:ob});
+      mkParty(name,type,{pan:(x=>PAN_RE.test(x)?x:'')((kid(el,'INCOMETAXNUMBER')||'').toUpperCase()),gstin,state:stateOf(gstin,kid(el,'LEDSTATENAME')),address:addr,open:type==='customer'?-ob:ob});
     }else{mkLedger(name,grp,-ob);L.ledgers++}
   });
   all('STOCKITEM').forEach(el=>{
@@ -1213,6 +1456,33 @@ function startTallyImport(buf){
    Actions
    ============================================================ */
 const acts={
+  tdsAuto:()=>{if(F&&F.d.tds){F.d.tds.manual=false;F.d.tds.baseManual=false;refreshTot()}},
+  newChallan:()=>openChallan(),
+  saveChallan:()=>{
+    const d=F.d,rows=[];
+    Object.entries(d.amts).forEach(([sec,a])=>{if(+a>0)rows.push({l:tdsLedger(sec),amt:+a})});
+    if(+d.int>0)rows.push({l:sysLedger('tdsint','Interest on Late Payment of TDS','Indirect Expenses'),amt:+d.int});
+    if(+d.fee>0)rows.push({l:sysLedger('tdsfee','TDS Late Fee & Other Charges','Indirect Expenses'),amt:+d.fee});
+    if(!rows.length)return toast('Enter the amount deposited',true);
+    if(d.bsr&&!/^\d{7}$/.test(d.bsr))return toast('BSR code must be 7 digits',true);
+    const v={id:uid(),ts:++seqTs+Date.now()*1000,type:'payment',no:d.no,date:d.date,bank:d.bank,rows,narr:`TDS challan · BSR ${d.bsr||'—'} · Challan no. ${d.cno||'—'}`,challan:{bsr:d.bsr,no:d.cno,date:d.date}};
+    const err=validateVoucher(v);if(err)return toast(err,true);
+    S.seq.payment=Math.max(S.seq.payment||0,parseInt((v.no.match(/(\d+)$/)||[0,0])[1])||0);
+    commit(v);closeModal();render();toast('Challan payment recorded');
+  },
+  addSec:()=>{ui.secDraft=[...readSecDOM(),{code:'',name:'',rInd:0,rOth:0,single:0,annual:0,onExcess:false}];render()},
+  delSec:el=>{const a=readSecDOM();a.splice(+el.dataset.i,1);ui.secDraft=a;render()},
+  saveSec:()=>{
+    const a=readSecDOM(),np=parseFloat($('#nopan').value);
+    if(a.some(x=>!x.code))return toast('Every section needs a code',true);
+    if(new Set(a.map(x=>x.code.toLowerCase())).size!==a.length)return toast('Section codes must be unique',true);
+    const used=new Set(tdsRecords().map(r=>r.sec));
+    for(const c of used)if(!a.some(x=>x.code===c))return toast('Section '+c+' is used by existing entries and cannot be removed or renamed',true);
+    if(!(np>=0))return toast('Enter a valid rate for missing PAN',true);
+    S.tds.sections=a;S.tds.noPanRate=np;ui.secDraft=null;dirty();render();toast('TDS sections saved');
+  },
+  csvTdsReg:()=>csv('tds-register.csv',[['Date','Voucher','Deductee','PAN','Section','Amount paid','Rate %','TDS deducted'],...tdsRecords().filter(r=>r.date>=ui.from&&r.date<=ui.to).map(r=>[r.date,TYPES[r.vtype].label+' '+r.vno,pName(r.party),(party(r.party)||{}).pan||'',r.sec,r.base,r.rate,r.amt])]),
+  csvTds26:el=>{const q=quarters().find(x=>x.k===el.dataset.q);csv('tds-26Q-'+q.k+'.csv',[['Deductee','PAN','Section','Date of payment / credit','Amount paid / credited','Rate %','TDS deducted'],...tdsRecords().filter(r=>r.date>=q.from&&r.date<=q.to&&r.amt>0).map(r=>[pName(r.party),(party(r.party)||{}).pan||'',r.sec,r.date,r.base,r.rate,r.amt])])},
   close:()=>closeModal(),
   newV:el=>openVoucher(el.dataset.t),
   editV:el=>{const v=S.vouchers.find(x=>x.id===el.dataset.id);if(v)openVoucher(v.type,v)},
@@ -1229,6 +1499,9 @@ const acts={
     const old=S.vouchers.find(x=>x.id===d.id);
     if(old){d.ts=old.ts}else{d.ts=++seqTs+Date.now()*1000;S.seq[d.type]=Math.max(S.seq[d.type]||0,parseInt((d.no.match(/(\d+)$/)||[0,0])[1])||0)}
     if(TYPES[d.type].kind==='inv'){d.lines=d.lines.map(l=>({...l,qty:+l.qty,rate:+l.rate,disc:+l.disc||0,gst:+l.gst}))}
+    if(d.type==='payment')d.rows=d.rows.map(r=>({l:r.l,amt:+r.amt,...(r.tsec?{tsec:r.tsec,tded:r.tded||'',tamt:+r.tamt||0,trate:+r.trate||0}:{})}));
+    if(d.type==='receipt')d.rows=d.rows.map(r=>({l:r.l,amt:+r.amt,...(+r.tdsr>0?{tdsr:+r.tdsr}:{})}));
+    if(d.type==='purchase'){if(d.tds&&d.tds.sec)d.tds={sec:d.tds.sec,base:+d.tds.base||0,rate:+d.tds.rate||0,amt:+d.tds.amt||0};else delete d.tds}
     delete d.entries;commit(d);closeModal();render();toast(TYPES[d.type].label+' '+d.no+' saved');
   },
   delV:async el=>{const dv=S.vouchers.find(v=>v.id===el.dataset.id);
@@ -1241,6 +1514,7 @@ const acts={
     if(!d.name.trim())return toast('Name is required',true);
     d.name=d.name.trim();
     if(d.gstin&&!GSTIN_RE.test(d.gstin))return toast('GSTIN format is invalid (expected e.g. 27AABCS1234F1Z5)',true);
+    d.pan=(d.pan||'').toUpperCase().trim();if(d.pan&&!PAN_RE.test(d.pan))return toast('PAN format is invalid (expected e.g. ABCDE1234F)',true);
     if(S.parties.some(p=>p.id!==d.id&&p.name.toLowerCase()===d.name.toLowerCase()))return toast('A party with this name already exists',true);
     d.open=+d.open||0;
     if(id){const ex=party(id);if(ex.type!==d.type&&usedLedger(plId(id)))return toast('Type cannot change once transactions exist',true)}
@@ -1302,6 +1576,7 @@ document.addEventListener('click',e=>{
   const n=e.target.closest('[data-nav]');if(n){e.preventDefault();return go(n.dataset.nav)}
   const r=e.target.closest('[data-rep]');if(r){ui.rep=r.dataset.rep;return render()}
   const g=e.target.closest('[data-gst]');if(g){ui.gst=g.dataset.gst;return render()}
+  const td=e.target.closest('[data-tds]');if(td){ui.tds=td.dataset.tds;ui.secDraft=null;return render()}
   const a=e.target.closest('[data-act]');
   if(a&&acts[a.dataset.act]){e.stopPropagation();return acts[a.dataset.act](a,e)}
   if(e.target.id==='modal')closeModal();
@@ -1310,7 +1585,7 @@ async function formInput(e){
   const t=e.target;
   if(t.dataset.k&&F){
     let v=t.value;if(t.type==='number')v=v===''?'':parseFloat(v);
-    if(t.dataset.g)F.d[t.dataset.g][+t.dataset.i][t.dataset.k]=v;else F.d[t.dataset.k]=v;
+    if(t.dataset.o)F.d[t.dataset.o][t.dataset.k]=v;else if(t.dataset.g)F.d[t.dataset.g][+t.dataset.i][t.dataset.k]=v;else F.d[t.dataset.k]=v;
     if(F.on)F.on(t,e.type==='change');
     return;
   }
@@ -1319,7 +1594,7 @@ async function formInput(e){
   if(e.type==='change'&&t.id==='tallyfile'){const f=t.files[0];t.value='';if(!f)return;if((S.vouchers.length||S.parties.length)&&!await ask('Merge this Tally file into your current books? Existing ledgers and vouchers with the same names / numbers are kept as they are. Download a backup first if unsure.'))return;f.arrayBuffer().then(startTallyImport);return}
   if(e.type==='change'&&t.id==='restore'){
     const f=t.files[0];if(!f)return;const rd=new FileReader();
-    rd.onload=async()=>{try{const j=JSON.parse(rd.result);if(!j.company||!j.ledgers||!j.vouchers)throw 0;if(!await ask('Replace all current data with this backup?'))return;S=j;dirty();setPeriod();render();toast('Backup restored')}catch(x){toast('Not a valid BooksERP backup file',true)}};
+    rd.onload=async()=>{try{const j=JSON.parse(rd.result);if(!j.company||!j.ledgers||!j.vouchers)throw 0;if(!await ask('Replace all current data with this backup?'))return;S=j;migrate();dirty();setPeriod();render();toast('Backup restored')}catch(x){toast('Not a valid BooksERP backup file',true)}};
     rd.readAsText(f);
   }
 }
