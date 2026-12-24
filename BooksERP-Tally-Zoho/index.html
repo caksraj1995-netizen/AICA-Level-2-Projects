@@ -224,7 +224,11 @@ function blank(){
     parties:[],items:[],vouchers:[],seq:{}
   };
 }
-let hold0=0;function persist(){if(typeof hold!=='undefined'&&hold)return;try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}}
+let persistTimer=null;
+function persistNow(){if(persistTimer){clearTimeout(persistTimer);persistTimer=null}if(typeof hold!=='undefined'&&hold)return;try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}}
+function persist(){if(typeof hold!=='undefined'&&hold)return;if(persistTimer)clearTimeout(persistTimer);persistTimer=setTimeout(persistNow,400)} // batched: many saves in a row cost one write
+addEventListener('pagehide',()=>{if(persistTimer)persistNow()});
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden'&&persistTimer)persistNow()});
 function loadState(){try{const j=localStorage.getItem(KEY);if(j){S=JSON.parse(j);return}}catch(e){}S=blank()}
 const dirty=()=>{IDX=null;persist()};
 const led=id=>S.ledgers.find(l=>l.id===id);
@@ -269,6 +273,20 @@ function stockAsOf(upto){
   return m;
 }
 const stockVal=m=>r2(Object.values(m).reduce((t,x)=>t+x.val,0));
+// first point at which running stock of any item would go below zero, for a given list of vouchers
+function firstNegative(vouchers){
+  const q={};S.items.forEach(i=>{if(i.type!=='service')q[i.id]=+i.openQty||0});
+  const vs=vouchers.filter(v=>v.lines).slice().sort(byDate);
+  for(const v of vs){
+    const c=v.calc||calcInv(v);
+    for(const l of c.lines){
+      if(!(l.item in q))continue;const n=+l.qty||0;
+      q[l.item]+=(v.type==='purchase'||v.type==='creditnote')?n:-n;
+      if(q[l.item]<-1e-9)return{item:(item(l.item)||{}).name,date:v.date,qty:r2(q[l.item])};
+    }
+  }
+  return null;
+}
 const openingStockVal=()=>sum(S.items.filter(i=>i.type!=='service'),i=>(+i.openQty||0)*(+i.openRate||0));
 
 /* ============================================================
@@ -319,7 +337,7 @@ function newVoucher(type,f){
   if(!v.no)v.no=nextNo(type);
   return v;
 }
-function validateVoucher(v){
+function validateVoucher(v,skipStock){
   const T=TYPES[v.type];
   if(!v.date)return'Date is required';
   if(v.date<S.company.fyStart||v.date>fyEnd())return`Date must fall within the financial year ${fmtDate(S.company.fyStart)} to ${fmtDate(fyEnd())}`;
@@ -330,6 +348,10 @@ function validateVoucher(v){
     if(!v.pos)return'Select the place of supply';
     if(!v.lines.length)return'Add at least one line';
     for(const l of v.lines){if(!l.item)return'Select an item on every line';if(!(+l.qty>0))return'Quantity must be greater than zero';if(!(+l.rate>=0)||l.rate==='')return'Enter a rate on every line'}
+    if(!skipStock&&!S.company.allowNegStock){
+      const n=firstNegative([...S.vouchers.filter(x=>x.id!==v.id),v]);
+      if(n)return`Not enough stock: ${n.item} would go to ${n.qty} on ${fmtDate(n.date)}. Record the purchase first, fix the quantity, or allow negative stock in Settings.`;
+    }
   }else if(T.kind==='cash'){
     if(!v.bank)return'Select the bank / cash account';
     const rows=v.rows.filter(r=>r.l||+r.amt);
@@ -684,6 +706,7 @@ pages.settings=function(){
     <div><label class="f">GSTIN</label><input data-c="gstin" value="${esc(c.gstin)}" placeholder="27AABCS1234F1Z5" maxlength="15" style="text-transform:uppercase"></div>
     <div><label class="f">State (place of business)</label><select data-c="state">${stateOpts(c.state)}</select></div>
     <div><label class="f">Financial year starts on</label><input type="date" data-c="fyStart" value="${c.fyStart}"></div>
+    <div><label class="f">Selling more than the stock in hand</label><select data-c="allowNegStock"><option value="0"${!c.allowNegStock?' selected':''}>Block (recommended)</option><option value="1"${c.allowNegStock?' selected':''}>Allow negative stock</option></select></div>
     <div><label class="f">Round off invoice totals</label><select data-c="roundOff"><option value="1"${c.roundOff?' selected':''}>Yes – nearest rupee</option><option value="0"${!c.roundOff?' selected':''}>No</option></select></div>
   </div>
   <div class="fg"><div><label class="f">Address (printed on invoices)</label><textarea data-c="address" rows="2">${esc(c.address)}</textarea></div>
@@ -1148,7 +1171,7 @@ function tallyImport(text){
     if(S.vouchers.some(v=>v.type===type&&v.no===r.no))return skip('already exists');
     let v=null;
     try{v=T.kind==='inv'?tryInv(type,r):T.kind==='cash'?tryCash(type,r):T.kind==='contra'?tryContra(r):null}catch(e){v=null}
-    if(v&&validateVoucher(v))v=null;
+    if(v&&validateVoucher(v,true))v=null;
     if(v){commit(v);L.native[type]=(L.native[type]||0)+1;return}
     const jno=type==='journal'?r.no:(r.tn||TNAME[type])+'-'+r.no;
     if(S.vouchers.some(x=>x.type==='journal'&&x.no===jno))return skip('already exists');
@@ -1208,7 +1231,9 @@ const acts={
     if(TYPES[d.type].kind==='inv'){d.lines=d.lines.map(l=>({...l,qty:+l.qty,rate:+l.rate,disc:+l.disc||0,gst:+l.gst}))}
     delete d.entries;commit(d);closeModal();render();toast(TYPES[d.type].label+' '+d.no+' saved');
   },
-  delV:async el=>{if(!await ask('Delete this voucher? This cannot be undone.'))return;S.vouchers=S.vouchers.filter(v=>v.id!==el.dataset.id);dirty();closeModal();render();toast('Voucher deleted')},
+  delV:async el=>{const dv=S.vouchers.find(v=>v.id===el.dataset.id);
+    if(dv&&dv.lines&&!S.company.allowNegStock){const n=firstNegative(S.vouchers.filter(x=>x.id!==dv.id));if(n&&!firstNegative(S.vouchers))return toast(`Cannot delete: ${n.item} would go to ${n.qty} on ${fmtDate(n.date)} because later sales depend on this stock.`,true)}
+    if(!await ask('Delete this voucher? This cannot be undone.'))return;S.vouchers=S.vouchers.filter(v=>v.id!==el.dataset.id);dirty();closeModal();render();toast('Voucher deleted')},
   newP:el=>openParty(el.dataset.t),
   editP:el=>openParty(null,el.dataset.id)||0,
   saveP:el=>{
@@ -1253,7 +1278,7 @@ const acts={
     if(n.gstin&&!GSTIN_RE.test(n.gstin))return toast('GSTIN format is invalid',true);
     if(n.fyStart!==c.fyStart){const e=(()=>{const d=new Date(n.fyStart+'T00:00:00');d.setFullYear(d.getFullYear()+1);d.setDate(d.getDate()-1);return iso(d)})();
       if(S.vouchers.some(v=>v.date<n.fyStart||v.date>e))return toast('Some vouchers fall outside the new financial year',true)}
-    Object.assign(c,{name:n.name.trim(),gstin:n.gstin,state:n.state,fyStart:n.fyStart,roundOff:n.roundOff==='1',address:n.address,bank:n.bank,terms:n.terms});
+    Object.assign(c,{name:n.name.trim(),gstin:n.gstin,state:n.state,fyStart:n.fyStart,roundOff:n.roundOff==='1',allowNegStock:n.allowNegStock==='1',address:n.address,bank:n.bank,terms:n.terms});
     S.vouchers.forEach(v=>post(v));dirty();setPeriod();render();toast('Company profile saved');
   },
   tallyApply:()=>{pendingImport=null;hold=false;IDX=null;persist();setPeriod();closeModal();render();toast('Tally data imported')},
