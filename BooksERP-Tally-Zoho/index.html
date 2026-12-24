@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>BooksERP — Accounting + ERP (Tally-style books, Zoho-style modules)</title>
+<meta name="claude:search" content="BooksERP is a small business accounting and ERP app. You record sales, purchases, receipts, payments and journals in double-entry books, manage customers, vendors and stock items, and view the trial balance, profit and loss, balance sheet and GST return summaries. It has a light dashboard layout with a left sidebar and resembles Tally Prime combined with Zoho Books; it can import and export Tally XML.">
 <style>
 :root{
   --bg:#f4f6fa;--card:#fff;--ink:#1c2433;--mute:#667085;--line:#e4e8ef;
@@ -82,6 +83,8 @@ label.f{display:block;font-size:12px;color:var(--mute);margin-bottom:3px}
 .totbox{margin-left:auto;width:min(340px,100%)}
 .totbox div{display:flex;justify-content:space-between;padding:3px 0}
 .totbox .g{font-weight:700;font-size:16px;border-top:2px solid var(--ink);margin-top:4px;padding-top:6px}
+#ask{position:fixed;inset:0;background:rgba(16,24,40,.5);display:none;align-items:center;justify-content:center;z-index:70;padding:14px}#ask.on{display:flex}
+#ask .box{background:#fff;border-radius:12px;padding:20px 22px;max-width:420px;width:100%;box-shadow:0 20px 60px rgba(0,0,0,.3)}#ask .acts{display:flex;gap:8px;justify-content:flex-end;margin-top:14px}
 #toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#1c2433;color:#fff;padding:10px 18px;border-radius:8px;display:none;z-index:99;max-width:90vw}
 #toast.bad{background:var(--bad)}
 .bars{display:flex;align-items:flex-end;gap:10px;height:170px;padding:6px 4px 0;border-bottom:1px solid var(--line)}
@@ -124,6 +127,7 @@ label.f{display:block;font-size:12px;color:var(--mute);margin-bottom:3px}
   <main id="main"></main>
 </div>
 <div id="modal"><div class="dlg" id="dlg"></div></div>
+<div id="ask"><div class="box"><p id="ask-msg"></p><div class="acts"><button class="btn" id="ask-no">Cancel</button><button class="btn p" id="ask-yes">Confirm</button></div></div></div>
 <div id="toast"></div>
 
 <script>
@@ -182,8 +186,23 @@ function inWords(n){
     if(cr)s+=three(cr)+' Crore ';if(l)s+=two(l)+' Lakh ';if(t)s+=two(t)+' Thousand ';if(x)s+=three(x);return s.trim()};
   return 'Rupees '+conv(rs)+(ps?' and '+two(ps)+' Paise':'')+' Only';
 }
+function ask(msg,ok){return new Promise(res=>{const a=$('#ask');$('#ask-msg').textContent=msg;$('#ask-yes').textContent=ok||'Confirm';a.classList.add('on');
+  const done=v=>{a.classList.remove('on');$('#ask-yes').onclick=$('#ask-no').onclick=null;res(v)};$('#ask-yes').onclick=()=>done(true);$('#ask-no').onclick=()=>done(false);$('#ask-yes').focus()})}
 function toast(m,bad){const t=$('#toast');t.textContent=m;t.className=bad?'bad':'';t.style.display='block';clearTimeout(toast.t);toast.t=setTimeout(()=>t.style.display='none',bad?4200:2200)}
-function download(name,text,mime){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type:mime||'text/plain'}));a.download=name;document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},500)}
+let DL=null;
+(async()=>{try{if(window.claude)DL=await claude.use('downloads')}catch(e){}})();
+function download(name,text,mime){
+  if(window.claude){ // sandboxed page: files go through the downloads capability
+    if(!DL)return toast('Saving files is not available in this view — open the page in claude.ai',true);
+    let n=name,note='';if(/\.xml$/i.test(n)){n+='.txt';note=' — rename to .xml before importing into Tally'}
+    DL.save({filename:n,data:text}).then(()=>toast('Saved '+n+note)).catch(e=>{if(!e||e.code!=='declined')toast('Could not save the file ('+((e&&(e.message||e.code))||'error')+')',true)});return;
+  }
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type:mime||'text/plain'}));a.download=name;document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},500)}
+function printHtml(title,html){
+  if(!window.claude){document.body.classList.add('printing');window.print();document.body.classList.remove('printing');return}
+  const css=[...document.querySelectorAll('style')].map(x=>x.textContent).join('\n');
+  download(title.replace(/[^\w.-]+/g,'_')+'.html','<!DOCTYPE html><html><head><meta charset="utf-8"><title>'+esc(title)+'</title><style>'+css+'</style></head><body style="padding:24px;background:#fff">'+html+'<script>setTimeout(function(){print()},400)<\/script></body></html>','text/html');
+}
 function csv(name,rows){download(name,rows.map(r=>r.map(c=>{c=String(c==null?'':c);return /[",\n]/.test(c)?'"'+c.replace(/"/g,'""')+'"':c}).join(',')).join('\n'),'text/csv')}
 
 /* ============================================================
@@ -389,7 +408,7 @@ const ui={page:'dashboard',rep:'daybook',gst:'gstr1',from:'',to:'',q:'',tf:'',re
 const NAV=[['dashboard','Dashboard','◧'],['sales','Sales','↗'],['purchases','Purchases','↙'],['banking','Banking','▣'],['journal','Journal','✎'],
   ['parties','Customers & Vendors','☺'],['items','Items & Inventory','▤'],['ledgers','Chart of Accounts','☰'],['reports','Reports','▥'],['gst','GST','%'],['settings','Settings','⚙']];
 function setPeriod(){ui.from=S.company.fyStart;ui.to=fyEnd()}
-function go(p){ui.page=p;ui.q='';ui.tf='';location.hash=p;render()}
+function go(p){ui.page=p;ui.q='';ui.tf='';location.hash='p-'+p;render()}
 function render(){
   $('#nav').innerHTML=NAV.map(([k,t,i])=>`<a class="${ui.page===k?'on':''}" data-nav="${k}"><i>${i}</i>${t}</a>`).join('');
   $('#foot').innerHTML=`FY ${fmtDate(S.company.fyStart)} → ${fmtDate(fyEnd())}<br>Data is stored in this browser only. Use Settings → Backup.`;
@@ -437,7 +456,7 @@ pages.dashboard=function(){
   const top=S.parties.filter(p=>p.type==='customer').map(p=>({p,b:closing(plId(p.id),end)})).filter(x=>x.b>0).sort((a,b)=>b.b-a.b).slice(0,5);
   const empty=!S.vouchers.length&&!S.parties.length;
   return window._hd('Dashboard',`<button class="btn p" data-act="newV" data-t="sales">+ New Invoice</button>`)+
-  (empty?`<div class="card"><h3>Welcome to BooksERP</h3><p class="mute">A double-entry accounting engine (like Tally) with sales, purchases, inventory, banking and GST modules (like Zoho). Start by setting up your company in <a href="#settings" data-nav="settings" style="color:var(--acc)">Settings</a>, or explore with sample data.</p><button class="btn p" data-act="demo">Load sample data</button></div>`:'')+
+  (empty?`<div class="card"><h3>Welcome to BooksERP</h3><p class="mute">A double-entry accounting engine (like Tally) with sales, purchases, inventory, banking and GST modules (like Zoho). Start by setting up your company in <a href="#p-settings" data-nav="settings" style="color:var(--acc)">Settings</a>, or explore with sample data.</p><button class="btn p" data-act="demo">Load sample data</button></div>`:'')+
   `<div class="grid kpis">
     <div class="kpi"><div class="l">Receivables</div><div class="v">${money0(recv)}</div><div class="s">${debt.filter(x=>x>0).length} customers owe you</div></div>
     <div class="kpi"><div class="l">Payables</div><div class="v">${money0(pay)}</div><div class="s">${cred.filter(x=>x<0).length} vendors to pay</div></div>
@@ -524,7 +543,7 @@ pages.ledgers=function(){
 const REPS=[['daybook','Day Book'],['ledger','Ledger'],['tb','Trial Balance'],['pl','Profit & Loss'],['bs','Balance Sheet'],['stock','Stock Summary'],['recv','Receivables'],['pay','Payables']];
 pages.reports=function(){
   const tabs=`<div class="tabs noprint">${REPS.map(([k,t])=>`<a class="${ui.rep===k?'on':''}" data-rep="${k}">${t}</a>`).join('')}</div>`;
-  return window._hd('Reports',`<button class="btn noprint" onclick="window.print()">Print</button>`)+tabs+reportBody();
+  return window._hd('Reports',`<button class="btn noprint" data-act="printPage">Print</button>`)+tabs+reportBody();
 };
 function reportBody(){
   const f=ui.from,t=ui.to,fs=S.company.fyStart;
@@ -622,7 +641,7 @@ pages.gst=function(){
   let from=fs,to=end;
   if(ui.gstm){from=ui.gstm+'-01';const d=new Date(+ui.gstm.slice(0,4),+ui.gstm.slice(5,7),0);to=iso(d)}
   const D=gstData(from,to);
-  const head=window._hd('GST Returns',`<button class="btn noprint" onclick="window.print()">Print</button>`)+
+  const head=window._hd('GST Returns',`<button class="btn noprint" data-act="printPage">Print</button>`)+
    `<div class="tabs noprint"><a class="${ui.gst==='gstr1'?'on':''}" data-gst="gstr1">GSTR-1 (Outward supplies)</a><a class="${ui.gst==='gstr3b'?'on':''}" data-gst="gstr3b">GSTR-3B (Summary &amp; liability)</a></div>
    <div class="bar noprint"><span class="mute">Return period</span><input type="month" data-ui="gstm" value="${ui.gstm}" min="${fs.slice(0,7)}" max="${end.slice(0,7)}"><button class="btn sm" data-act="gstFY">Whole FY</button><span class="mute">${fmtDate(from)} to ${fmtDate(to)}</span></div>`;
   if(!S.company.gstin)var warn='<div class="card" style="background:var(--warnbg)"><b>Set your company GSTIN</b> in Settings for return-ready data.</div>';
@@ -1175,7 +1194,8 @@ const acts={
   newV:el=>openVoucher(el.dataset.t),
   editV:el=>{const v=S.vouchers.find(x=>x.id===el.dataset.id);if(v)openVoucher(v.type,v)},
   printV:el=>printView(el.dataset.id),
-  doPrint:()=>{document.body.classList.add('printing');window.print();document.body.classList.remove('printing')},
+  doPrint:()=>{const a=$('#printArea');printHtml('Invoice-'+((a.querySelector('b')||{}).textContent||''),a.outerHTML)},
+  printPage:()=>{const c=$('#main').cloneNode(true);c.querySelectorAll('.noprint,.tabs').forEach(x=>x.remove());printHtml(ui.page==='gst'?'GST-summary':'Report-'+ui.rep,c.innerHTML)},
   addLine:()=>{F.d.lines.push({item:'',hsn:'',unit:'',qty:1,rate:'',disc:0,gst:18});renderLines();refreshTot()},
   rmLine:el=>{if(F.d.lines.length>1){F.d.lines.splice(+el.dataset.i,1);renderLines();refreshTot()}},
   addRow:()=>{F.d.rows.push(F.kind==='journal'?{l:'',dr:'',cr:''}:{l:'',amt:''});renderRows();refreshTot()},
@@ -1188,7 +1208,7 @@ const acts={
     if(TYPES[d.type].kind==='inv'){d.lines=d.lines.map(l=>({...l,qty:+l.qty,rate:+l.rate,disc:+l.disc||0,gst:+l.gst}))}
     delete d.entries;commit(d);closeModal();render();toast(TYPES[d.type].label+' '+d.no+' saved');
   },
-  delV:el=>{if(!confirm('Delete this voucher? This cannot be undone.'))return;S.vouchers=S.vouchers.filter(v=>v.id!==el.dataset.id);dirty();closeModal();render();toast('Voucher deleted')},
+  delV:async el=>{if(!await ask('Delete this voucher? This cannot be undone.'))return;S.vouchers=S.vouchers.filter(v=>v.id!==el.dataset.id);dirty();closeModal();render();toast('Voucher deleted')},
   newP:el=>openParty(el.dataset.t),
   editP:el=>openParty(null,el.dataset.id)||0,
   saveP:el=>{
@@ -1201,7 +1221,7 @@ const acts={
     if(id){const ex=party(id);if(ex.type!==d.type&&usedLedger(plId(id)))return toast('Type cannot change once transactions exist',true)}
     saveParty(d);closeModal();render();toast('Saved '+d.name);
   },
-  delP:el=>{if(!confirm('Delete this party?'))return;const id=el.dataset.id;S.parties=S.parties.filter(p=>p.id!==id);S.ledgers=S.ledgers.filter(l=>l.id!==plId(id));dirty();closeModal();render()},
+  delP:async el=>{if(!await ask('Delete this party?'))return;const id=el.dataset.id;S.parties=S.parties.filter(p=>p.id!==id);S.ledgers=S.ledgers.filter(l=>l.id!==plId(id));dirty();closeModal();render()},
   newI:()=>openItem(),
   editI:el=>openItem(el.dataset.id),
   saveI:el=>{
@@ -1211,7 +1231,7 @@ const acts={
     if(d.type==='service'){d.openQty=0;d.openRate=0;d.reorder=0}
     saveItem(d);closeModal();render();toast('Item saved');
   },
-  delI:el=>{if(!confirm('Delete this item?'))return;S.items=S.items.filter(i=>i.id!==el.dataset.id);dirty();closeModal();render()},
+  delI:async el=>{if(!await ask('Delete this item?'))return;S.items=S.items.filter(i=>i.id!==el.dataset.id);dirty();closeModal();render()},
   newL:()=>openLedger(),
   editL:el=>openLedger(el.dataset.id),
   saveL:el=>{
@@ -1222,8 +1242,8 @@ const acts={
     else S.ledgers.push({id:el.dataset.nid,name:d.name.trim(),group:d.group,opening:op,sys:false});
     dirty();closeModal();render();toast('Ledger saved');
   },
-  delL:el=>{if(!confirm('Delete this ledger?'))return;S.ledgers=S.ledgers.filter(l=>l.id!==el.dataset.id);dirty();closeModal();render()},
-  viewLedger:el=>{closeModal();ui.page='reports';ui.rep='ledger';ui.repLedger=el.dataset.id;location.hash='reports';render()},
+  delL:async el=>{if(!await ask('Delete this ledger?'))return;S.ledgers=S.ledgers.filter(l=>l.id!==el.dataset.id);dirty();closeModal();render()},
+  viewLedger:el=>{closeModal();ui.page='reports';ui.rep='ledger';ui.repLedger=el.dataset.id;location.hash='p-reports';render()},
   fy:()=>{setPeriod();render()},
   gstFY:()=>{ui.gstm='';render()},
   saveCo:()=>{
@@ -1241,8 +1261,8 @@ const acts={
   tallyMasters:()=>download('Tally-Masters.xml',tallyMasters(),'application/xml'),
   tallyVouchers:()=>download('Tally-Vouchers.xml',tallyVouchers(),'application/xml'),
   backup:()=>download('booksERP-backup-'+today()+'.json',JSON.stringify(S,null,1),'application/json'),
-  demo:()=>{if((S.vouchers.length||S.parties.length)&&!confirm('Replace all current data with sample data?'))return;loadDemo();ui.page='dashboard';render();toast('Sample data loaded')},
-  reset:()=>{if(!confirm('Erase ALL data in this browser? Download a backup first if unsure.'))return;S=blank();dirty();setPeriod();render();toast('All data erased')},
+  demo:async()=>{if((S.vouchers.length||S.parties.length)&&!await ask('Replace all current data with sample data?'))return;loadDemo();ui.page='dashboard';render();toast('Sample data loaded')},
+  reset:async()=>{if(!await ask('Erase ALL data in this browser? Download a backup first if unsure.'))return;S=blank();dirty();setPeriod();render();toast('All data erased')},
   csvStock:()=>{const st=stockAsOf(ui.to);csv('stock-summary.csv',[['Item','HSN','Unit','Qty','Avg cost','Value'],...S.items.filter(i=>i.type!=='service').map(i=>[i.name,i.hsn,i.unit,st[i.id].qty,st[i.id].qty>0?r2(st[i.id].val/st[i.id].qty):0,st[i.id].val])])},
   csvB2B:el=>{const D=gstData(el.dataset.f,el.dataset.t);csv('gstr1-b2b.csv',[['GSTIN','Party','Invoice no','Date','Place of supply','Rate','Taxable','IGST','CGST','SGST','Invoice value'],...D.out.filter(v=>v.type==='sales'&&(party(v.party)||{}).gstin).flatMap(v=>v.calc.lines.map(l=>[party(v.party).gstin,party(v.party).name,v.no,v.date,v.pos,l.gst,l.amt,l.i,l.c,l.s,v.calc.total]))])},
   csvHSN:el=>{const D=gstData(el.dataset.f,el.dataset.t);const h={};D.out.forEach(v=>{const k=v.type==='creditnote'?-1:1;v.calc.lines.forEach(l=>{const key=(l.hsn||'-')+'|'+(l.unit||'')+'|'+l.gst;const o=h[key]||(h[key]=[0,0,0,0,0]);o[0]+=k*l.qty;o[1]+=k*l.amt;o[2]+=k*l.i;o[3]+=k*l.c;o[4]+=k*l.s})});
@@ -1261,7 +1281,7 @@ document.addEventListener('click',e=>{
   if(a&&acts[a.dataset.act]){e.stopPropagation();return acts[a.dataset.act](a,e)}
   if(e.target.id==='modal')closeModal();
 });
-function formInput(e){
+async function formInput(e){
   const t=e.target;
   if(t.dataset.k&&F){
     let v=t.value;if(t.type==='number')v=v===''?'':parseFloat(v);
@@ -1271,20 +1291,20 @@ function formInput(e){
   }
   if(e.type==='input'&&t.hasAttribute('data-q')){ui.q=t.value;const pos=t.selectionStart;render();const el=$('[data-q]');if(el){el.focus();el.setSelectionRange(pos,pos)}return}
   if(e.type==='change'&&t.dataset.ui){ui[t.dataset.ui]=t.value;render();return}
-  if(e.type==='change'&&t.id==='tallyfile'){const f=t.files[0];t.value='';if(!f)return;if((S.vouchers.length||S.parties.length)&&!confirm('Merge this Tally file into your current books? Existing ledgers and vouchers with the same names / numbers are kept as they are. Download a backup first if unsure.'))return;f.arrayBuffer().then(startTallyImport);return}
+  if(e.type==='change'&&t.id==='tallyfile'){const f=t.files[0];t.value='';if(!f)return;if((S.vouchers.length||S.parties.length)&&!await ask('Merge this Tally file into your current books? Existing ledgers and vouchers with the same names / numbers are kept as they are. Download a backup first if unsure.'))return;f.arrayBuffer().then(startTallyImport);return}
   if(e.type==='change'&&t.id==='restore'){
     const f=t.files[0];if(!f)return;const rd=new FileReader();
-    rd.onload=()=>{try{const j=JSON.parse(rd.result);if(!j.company||!j.ledgers||!j.vouchers)throw 0;if(!confirm('Replace all current data with this backup?'))return;S=j;dirty();setPeriod();render();toast('Backup restored')}catch(x){toast('Not a valid BooksERP backup file',true)}};
+    rd.onload=async()=>{try{const j=JSON.parse(rd.result);if(!j.company||!j.ledgers||!j.vouchers)throw 0;if(!await ask('Replace all current data with this backup?'))return;S=j;dirty();setPeriod();render();toast('Backup restored')}catch(x){toast('Not a valid BooksERP backup file',true)}};
     rd.readAsText(f);
   }
 }
 document.addEventListener('input',formInput);document.addEventListener('change',formInput);
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&$('#modal').classList.contains('on'))closeModal()});
-window.addEventListener('hashchange',()=>{const p=location.hash.slice(1);if(pages[p]&&p!==ui.page){ui.page=p;ui.q='';ui.tf='';render()}});
+window.addEventListener('hashchange',()=>{const p=location.hash.slice(1).replace(/^p-/,'');if(pages[p]&&p!==ui.page){ui.page=p;ui.q='';ui.tf='';render()}});
 
 /* ---------- Boot ---------- */
 loadState();setPeriod();
-{const p=location.hash.slice(1);if(pages[p])ui.page=p}
+{const p=location.hash.slice(1).replace(/^p-/,'');if(pages[p])ui.page=p}
 render();
 </script>
 </body>
