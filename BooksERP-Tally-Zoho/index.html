@@ -45,6 +45,7 @@ th{font-size:12px;color:var(--mute);text-transform:uppercase;letter-spacing:.3px
 td.n,th.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 tr.click{cursor:pointer}tr.click:hover td{background:#f5f8ff}
 tr.tot td{font-weight:700;background:#fafbfd;border-top:2px solid var(--line)}
+table.brs{max-width:760px}table.brs td{padding:7px 10px}tr.hl td{background:#fffaf0}
 tr.grp td{font-weight:600;background:#f7f9fc;color:#344054}
 tr.sub td:first-child{padding-left:26px}
 .scroll{overflow:auto;max-height:68vh;border:1px solid var(--line);border-radius:8px}
@@ -458,8 +459,8 @@ function utilise(o,i){
 /* ============================================================
    UI state, router
    ============================================================ */
-const ui={page:'dashboard',rep:'daybook',gst:'gstr1',from:'',to:'',q:'',tf:'',repLedger:'',gstm:'',tds:'register',tdsq:'',secDraft:null};
-const NAV=[['dashboard','Dashboard','◧'],['sales','Sales','↗'],['purchases','Purchases','↙'],['banking','Banking','▣'],['journal','Journal','✎'],
+const ui={page:'dashboard',rep:'daybook',gst:'gstr1',from:'',to:'',q:'',tf:'',repLedger:'',gstm:'',tds:'register',tdsq:'',secDraft:null,rcBank:'',rcDate:'',rcBal:'',rcBalFor:'',rcF:'all',stmt:null};
+const NAV=[['dashboard','Dashboard','◧'],['sales','Sales','↗'],['purchases','Purchases','↙'],['banking','Banking','▣'],['recon','Bank Reconciliation','⇄'],['journal','Journal','✎'],
   ['parties','Customers & Vendors','☺'],['items','Items & Inventory','▤'],['ledgers','Chart of Accounts','☰'],['reports','Reports','▥'],['gst','GST','%'],['tds','TDS','⌗'],['settings','Settings','⚙']];
 function setPeriod(){ui.from=S.company.fyStart;ui.to=fyEnd()}
 function go(p){ui.page=p;ui.q='';ui.tf='';location.hash='p-'+p;render()}
@@ -1129,6 +1130,117 @@ function openChallan(){
    <div class="acts"><button class="btn" data-act="close">Cancel</button><button class="btn p" data-act="saveChallan">Save challan payment</button></div>`,true);
 }
 
+/* ============================================================
+   Bank reconciliation
+   ============================================================ */
+const bankLeds=()=>S.ledgers.filter(l=>l.group==='Bank Accounts');
+// one row per voucher touching the bank ledger up to a date; v.clr[ledgerId] = date the bank cleared it
+function bankRows(lid,to){
+  const m={};
+  (idx()[lid]||[]).forEach(e=>{if(e.d>to)return;const o=m[e.v.id]||(m[e.v.id]={v:e.v,net:0});o.net=r2(o.net+e.dr-e.cr)});
+  return Object.values(m).map(o=>({...o,clr:(o.v.clr||{})[lid]||''})).filter(o=>Math.abs(o.net)>=0.005).sort((a,b)=>byDate(a.v,b.v));
+}
+function reconSum(lid,asOn){
+  const rows=bankRows(lid,asOn),books=closing(lid,asOn);
+  const unc=rows.filter(r=>!r.clr||r.clr>asOn);
+  const dep=sum(unc.filter(r=>r.net>0),r=>r.net),wd=sum(unc.filter(r=>r.net<0),r=>-r.net);
+  return{rows,unc,books,dep,wd,bank:r2(books-dep+wd)};
+}
+function parseCsvText(t){
+  const rows=[];let r=[],c='',q=false;
+  for(let i=0;i<t.length;i++){const ch=t[i];
+    if(q){if(ch==='"'){if(t[i+1]==='"'){c+='"';i++}else q=false}else c+=ch}
+    else if(ch==='"')q=true;
+    else if(ch===','){r.push(c);c=''}
+    else if(ch==='\n'||ch==='\r'){if(ch==='\r'&&t[i+1]==='\n')i++;r.push(c);c='';if(r.some(x=>x.trim()!==''))rows.push(r);r=[]}
+    else c+=ch}
+  r.push(c);if(r.some(x=>x.trim()!==''))rows.push(r);return rows;
+}
+function parseStmtDate(s){
+  s=String(s||'').trim();let y,m,d,x;
+  if(x=s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/)){y=+x[1];m=+x[2];d=+x[3]}
+  else if(x=s.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})/)){d=+x[1];m=+x[2];y=+x[3];if(y<100)y+=2000}
+  else if(x=s.match(/^(\d{1,2})[ \-]([A-Za-z]{3})[a-z]*[ \-,]+(\d{2,4})/)){d=+x[1];m=['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'].indexOf(x[2].toLowerCase())+1;y=+x[3];if(y<100)y+=2000}
+  else return'';
+  const dt=new Date(y,m-1,d);if(dt.getFullYear()!==y||dt.getMonth()!==m-1||dt.getDate()!==d)return'';
+  return iso(dt);
+}
+const stmtNum=s=>{s=String(s==null?'':s).replace(/[₹,\s]/g,'').replace(/(cr|dr)$/i,'');if(s==='')return NaN;const neg=/^\(.*\)$/.test(s)||s[0]==='-';s=s.replace(/[()\-]/g,'');const n=parseFloat(s);return isNaN(n)?NaN:neg?-n:n};
+// → {lines:[{date,desc,amt}], bal}  amt: +ve = deposit (bank credits you), −ve = withdrawal
+function parseStatement(text){
+  const rows=parseCsvText(text.replace(/^\uFEFF/,''));
+  let hi=-1,col={};
+  for(let i=0;i<Math.min(rows.length,40);i++){
+    const h=rows[i].map(x=>x.trim().toLowerCase());
+    const f=re=>h.findIndex(x=>re.test(x));
+    const date=f(/date/),wd=f(/withdraw|debit|^dr\b|paid out/),dp=f(/deposit|credit|^cr\b|paid in/),am=f(/^amount/);
+    if(date>=0&&((wd>=0&&dp>=0)||am>=0)){hi=i;col={date,wd,dp,am,desc:f(/narration|description|particular|remark|detail/),bal:f(/balance/),typ:f(/dr\s*\/\s*cr|^type$/)};break}
+  }
+  if(hi<0)throw new Error('Could not find the Date and Debit/Credit (or Amount) columns. Use a CSV with a header row.');
+  const lines=[];let bal=null;
+  rows.slice(hi+1).forEach(r=>{
+    const date=parseStmtDate(r[col.date]);if(!date)return;
+    let amt;
+    if(col.wd>=0&&col.dp>=0){const w=stmtNum(r[col.wd]),d=stmtNum(r[col.dp]);amt=(isNaN(d)?0:Math.abs(d))-(isNaN(w)?0:Math.abs(w))}
+    else{amt=stmtNum(r[col.am]);if(isNaN(amt))return;if(col.typ>=0&&/^d/i.test((r[col.typ]||'').trim()))amt=-Math.abs(amt)}
+    amt=r2(amt);if(!amt)return;
+    if(col.bal>=0){const b=stmtNum(r[col.bal]);if(!isNaN(b))bal=b}
+    lines.push({date,desc:col.desc>=0?(r[col.desc]||'').trim():'',amt});
+  });
+  if(!lines.length)throw new Error('No transactions found in this file.');
+  return{lines,bal};
+}
+// match each statement line to one un-cleared book entry with the same amount, nearest date on/after the voucher date
+function matchStatement(lid,lines){
+  const rows=bankRows(lid,'9999-12-31'),cand=rows.filter(r=>!r.clr),used=new Set();
+  lines.forEach(l=>{
+    l.vid=null;l.done=false;
+    let best=null,bd=1e9;
+    cand.forEach(r=>{if(used.has(r.v.id)||Math.abs(r.net-l.amt)>0.004)return;
+      const dd=(new Date(l.date+'T00:00:00')-new Date(r.v.date+'T00:00:00'))/864e5;if(dd<0||dd>60||dd>=bd)return;bd=dd;best=r});
+    if(best){used.add(best.v.id);l.vid=best.v.id}
+    else l.done=rows.some(r=>r.clr===l.date&&Math.abs(r.net-l.amt)<0.005);
+  });
+}
+const stmtState=l=>l.vid?'match':l.done?'done':'none';
+pages.recon=function(){
+  const bl=bankLeds();
+  if(!bl.length)return window._hd('Bank Reconciliation')+'<div class="card"><div class="empty">Create a ledger under <b>Bank Accounts</b> first.</div></div>';
+  if(!bl.some(l=>l.id===ui.rcBank))ui.rcBank=bl[0].id;
+  const lid=ui.rcBank;
+  if(ui.rcBalFor!==lid){ui.rcBal='';ui.rcBalFor=lid}
+  if(!ui.rcDate||ui.rcDate<S.company.fyStart||ui.rcDate>fyEnd())ui.rcDate=clampDate(today());
+  const asOn=ui.rcDate,R=reconSum(lid,asOn);
+  const has=ui.rcBal!==''&&ui.rcBal!=null&&!isNaN(+ui.rcBal),sb=has?+ui.rcBal:null,diff=has?r2(sb-R.bank):null;
+  let rows=R.rows;
+  if(ui.rcF==='unc')rows=R.unc;else if(ui.rcF==='clr')rows=R.rows.filter(r=>r.clr&&r.clr<=asOn);
+  const nm=(led(lid)||{}).name;
+  const st=ui.stmt&&ui.stmt.bank===lid?ui.stmt:null;
+  const nMatch=st?st.lines.filter(l=>l.vid).length:0;
+  return window._hd('Bank Reconciliation',`<span class="noprint"><button class="btn" data-act="printPage">Print</button></span>`)+
+  `<div class="card"><div class="bar noprint"><select data-ui="rcBank">${bl.map(l=>`<option value="${l.id}"${l.id===lid?' selected':''}>${esc(l.name)}</option>`).join('')}</select>
+   <span class="mute">Reconcile as on</span><input type="date" data-ui="rcDate" value="${asOn}" min="${S.company.fyStart}" max="${fyEnd()}">
+   <span class="mute">Closing balance per bank statement (₹)</span><input type="number" step="any" data-ui="rcBal" value="${has?esc(ui.rcBal):''}" style="width:150px" placeholder="optional">
+   <span class="sp"></span><label class="btn">Import statement (CSV)<input type="file" accept=".csv,text/csv" id="stmtfile" style="display:none"></label><button class="btn sm" data-act="csvRecon">Export CSV</button></div>
+   <table class="brs"><tbody>
+   <tr><td><b>Balance as per books</b> — ${esc(nm)} on ${fmtDate(asOn)}</td><td class="n"><b>${fmt(R.books)}</b></td></tr>
+   <tr><td>Less: deposits recorded in books but not yet credited by the bank <span class="mute">(${R.unc.filter(r=>r.net>0).length})</span></td><td class="n">− ${fmt(R.dep)}</td></tr>
+   <tr><td>Add: payments / cheques issued but not yet presented <span class="mute">(${R.unc.filter(r=>r.net<0).length})</span></td><td class="n">+ ${fmt(R.wd)}</td></tr>
+   <tr class="tot"><td>Balance as per bank (expected)</td><td class="n">${fmt(R.bank)}</td></tr>
+   ${has?`<tr><td>Balance as per bank statement</td><td class="n">${fmt(sb)}</td></tr>
+   <tr><td>Difference</td><td class="n">${Math.abs(diff)<0.005?'<span class="pill ok">Reconciled</span>':`<span class="pill bad">${fmt(diff)}</span>`}</td></tr>`:''}
+   </tbody></table>
+   ${has&&Math.abs(diff)>=0.005?`<div class="note">Not reconciled: compare the statement with the entries below — look for entries missing from the books (charges, interest, direct credits), amounts that differ, or items ticked as cleared that the bank has not processed.</div>`:''}
+   ${!has?'<div class="note">Enter the closing balance from your bank statement to see the difference. Tick each entry that appears on the statement; the bank date can be edited.</div>':''}</div>`+
+  (st?`<div class="card"><div class="bar"><h3 style="margin:0">Imported statement</h3><span class="mute">${st.lines.length} lines · ${nMatch} matched to un-cleared entries · ${st.lines.filter(l=>l.done).length} already cleared · ${st.lines.filter(l=>!l.vid&&!l.done).length} not in books</span><span class="sp"></span>${nMatch?`<button class="btn p noprint" data-act="applyStmt">Mark ${nMatch} as cleared</button>`:''}<button class="btn sm noprint" data-act="dropStmt">Discard</button></div>
+   <div class="scroll" style="max-height:300px"><table><thead><tr><th>Date</th><th>Description</th><th class="n">Deposit</th><th class="n">Withdrawal</th><th>Status</th></tr></thead><tbody>
+   ${st.lines.map(l=>{const v=l.vid&&S.vouchers.find(x=>x.id===l.vid),s=stmtState(l);return`<tr><td>${fmtDate(l.date)}</td><td>${esc(l.desc)}</td><td class="n">${l.amt>0?fmt(l.amt):''}</td><td class="n">${l.amt<0?fmt(-l.amt):''}</td><td>${s==='match'&&v?`<span class="pill ok">${esc(TYPES[v.type].label+' '+v.no)}</span>`:s==='done'?'<span class="pill">Already cleared</span>':'<span class="pill bad">Not in books</span>'}</td></tr>`}).join('')}</tbody></table></div>
+   <div class="note">Lines marked “Not in books” (bank charges, interest, direct receipts) need a voucher: record them from Banking, then import again. Matching is by exact amount and nearest date.</div></div>`:'')+
+  `<div class="card"><div class="bar"><h3 style="margin:0">Bank entries up to ${fmtDate(asOn)}</h3><span class="sp"></span><select data-ui="rcF"><option value="all"${ui.rcF==='all'?' selected':''}>All entries</option><option value="unc"${ui.rcF==='unc'?' selected':''}>Not yet cleared</option><option value="clr"${ui.rcF==='clr'?' selected':''}>Cleared</option></select></div>
+   ${rows.length?`<div class="scroll" style="max-height:520px"><table><thead><tr><th style="width:60px">Cleared</th><th>Date</th><th>Voucher</th><th>Particulars</th><th class="n">Deposit</th><th class="n">Withdrawal</th><th>Cleared on (bank date)</th></tr></thead><tbody>
+   ${rows.map(r=>{const v=r.v;return`<tr class="${r.clr&&r.clr<=asOn?'':'hl'}"><td><input type="checkbox" data-act="clrToggle" data-id="${v.id}"${r.clr?' checked':''}></td><td class="nw">${fmtDate(v.date)}</td><td class="nw"><a data-act="editV" data-id="${v.id}" style="cursor:pointer">${esc(TYPES[v.type].label+' '+v.no)}</a></td><td>${esc(vpart(v))}</td><td class="n">${r.net>0?fmt(r.net):''}</td><td class="n">${r.net<0?fmt(-r.net):''}</td><td>${r.clr?`<input type="date" data-clrd="${v.id}" value="${r.clr}" min="${v.date}" max="${fyEnd()}">${r.clr>asOn?' <span class="pill warn">after this date</span>':''}`:'<span class="mute">—</span>'}</td></tr>`}).join('')}</tbody></table></div>`:'<div class="empty">No entries</div>'}</div>`;
+};
+
 function loadDemo(){
   const rnd=(()=>{let a=20260401;return()=>{a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}})();
   const ri=(a,b)=>a+Math.floor(rnd()*(b-a+1));
@@ -1191,6 +1303,9 @@ function loadDemo(){
       if(rows.length)commit(newVoucher('payment',{date,bank:'bank',rows,narr:'TDS challan (sample)',challan:{bsr:'0510308',no:String(10000+m),date}}))}}
     if(m%3===0){const date=dt(m,10);if(date<=T)commit(newVoucher('contra',{date,from:'bank',to:'cash',amt:20000,narr:'Cash withdrawn'}))}
   }
+  // sample bank statement: most older bank entries have cleared 0-3 days after the voucher date
+  const cut=iso(new Date(Date.now()-6*864e5));
+  S.vouchers.forEach(v=>{if(v.date>cut)return;v.entries.forEach(e=>{if(e.l==='bank'){const k=Math.floor(rnd()*4);if(rnd()<0.08)return;(v.clr||(v.clr={})).bank=addDays(v.date,k)}})});
   setPeriod();dirty();
 }
 
@@ -1456,6 +1571,31 @@ function startTallyImport(buf){
    Actions
    ============================================================ */
 const acts={
+  clrToggle:el=>{
+    const v=S.vouchers.find(x=>x.id===el.dataset.id);if(!v)return;const lid=ui.rcBank;
+    if(v.clr&&v.clr[lid]){delete v.clr[lid];if(!Object.keys(v.clr).length)delete v.clr}
+    else{(v.clr||(v.clr={}))[lid]=ui.rcDate<v.date?v.date:ui.rcDate}
+    dirty();render();
+  },
+  setClr:t=>{
+    const v=S.vouchers.find(x=>x.id===t.dataset.clrd);if(!v||!v.clr)return;const d=t.value;
+    if(!d||d<v.date||d>fyEnd()){toast('Bank date cannot be before the voucher date ('+fmtDate(v.date)+') or outside the financial year',true);return render()}
+    v.clr[ui.rcBank]=d;dirty();render();
+  },
+  applyStmt:()=>{
+    const st=ui.stmt;if(!st)return;let n=0;
+    st.lines.forEach(l=>{if(!l.vid)return;const v=S.vouchers.find(x=>x.id===l.vid);if(v){(v.clr||(v.clr={}))[st.bank]=l.date;n++}});
+    if(st.bal!=null){ui.rcBal=String(st.bal);ui.rcBalFor=st.bank}
+    const last=st.lines.map(l=>l.date).sort().pop();if(last)ui.rcDate=clampDate(last);
+    ui.stmt=null;dirty();render();toast(n+' entries marked as cleared');
+  },
+  dropStmt:()=>{ui.stmt=null;render()},
+  csvRecon:()=>{
+    const lid=ui.rcBank,asOn=ui.rcDate,R=reconSum(lid,asOn),nm=(led(lid)||{}).name;
+    csv('bank-reconciliation.csv',[['Bank reconciliation',nm,'as on',asOn],[],['Balance as per books','','',R.books],['Less: deposits not yet credited','','',R.dep],['Add: payments not yet presented','','',R.wd],['Balance as per bank (expected)','','',R.bank],
+      ...(ui.rcBal!==''&&!isNaN(+ui.rcBal)?[['Balance as per bank statement','','',+ui.rcBal],['Difference','','',r2(+ui.rcBal-R.bank)]]:[]),[],['Not yet cleared'],['Date','Voucher','Particulars','Deposit','Withdrawal'],
+      ...R.unc.map(r=>[r.v.date,TYPES[r.v.type].label+' '+r.v.no,vpart(r.v),r.net>0?r.net:'',r.net<0?-r.net:''])]);
+  },
   tdsAuto:()=>{if(F&&F.d.tds){F.d.tds.manual=false;F.d.tds.baseManual=false;refreshTot()}},
   newChallan:()=>openChallan(),
   saveChallan:()=>{
@@ -1488,7 +1628,7 @@ const acts={
   editV:el=>{const v=S.vouchers.find(x=>x.id===el.dataset.id);if(v)openVoucher(v.type,v)},
   printV:el=>printView(el.dataset.id),
   doPrint:()=>{const a=$('#printArea');printHtml('Invoice-'+((a.querySelector('b')||{}).textContent||''),a.outerHTML)},
-  printPage:()=>{const c=$('#main').cloneNode(true);c.querySelectorAll('.noprint,.tabs').forEach(x=>x.remove());printHtml(ui.page==='gst'?'GST-summary':'Report-'+ui.rep,c.innerHTML)},
+  printPage:()=>{const c=$('#main').cloneNode(true);c.querySelectorAll('.noprint,.tabs').forEach(x=>x.remove());printHtml(ui.page==='gst'?'GST-summary':ui.page==='recon'?'Bank-reconciliation':'Report-'+ui.rep,c.innerHTML)},
   addLine:()=>{F.d.lines.push({item:'',hsn:'',unit:'',qty:1,rate:'',disc:0,gst:18});renderLines();refreshTot()},
   rmLine:el=>{if(F.d.lines.length>1){F.d.lines.splice(+el.dataset.i,1);renderLines();refreshTot()}},
   addRow:()=>{F.d.rows.push(F.kind==='journal'?{l:'',dr:'',cr:''}:{l:'',amt:''});renderRows();refreshTot()},
@@ -1502,7 +1642,7 @@ const acts={
     if(d.type==='payment')d.rows=d.rows.map(r=>({l:r.l,amt:+r.amt,...(r.tsec?{tsec:r.tsec,tded:r.tded||'',tamt:+r.tamt||0,trate:+r.trate||0}:{})}));
     if(d.type==='receipt')d.rows=d.rows.map(r=>({l:r.l,amt:+r.amt,...(+r.tdsr>0?{tdsr:+r.tdsr}:{})}));
     if(d.type==='purchase'){if(d.tds&&d.tds.sec)d.tds={sec:d.tds.sec,base:+d.tds.base||0,rate:+d.tds.rate||0,amt:+d.tds.amt||0};else delete d.tds}
-    delete d.entries;commit(d);closeModal();render();toast(TYPES[d.type].label+' '+d.no+' saved');
+    delete d.entries;commit(d);closeModal();render();toast(TYPES[d.type].label+' '+d.no+' saved'+(old&&old.clr&&(old.date!==d.date||old.amount!==d.amount||old.bank!==d.bank)?' — it was marked cleared in bank reconciliation; recheck it':''));
   },
   delV:async el=>{const dv=S.vouchers.find(v=>v.id===el.dataset.id);
     if(dv&&dv.lines&&!S.company.allowNegStock){const n=firstNegative(S.vouchers.filter(x=>x.id!==dv.id));if(n&&!firstNegative(S.vouchers))return toast(`Cannot delete: ${n.item} would go to ${n.qty} on ${fmtDate(n.date)} because later sales depend on this stock.`,true)}
@@ -1590,6 +1730,10 @@ async function formInput(e){
     return;
   }
   if(e.type==='input'&&t.hasAttribute('data-q')){ui.q=t.value;const pos=t.selectionStart;render();const el=$('[data-q]');if(el){el.focus();el.setSelectionRange(pos,pos)}return}
+  if(e.type==='change'&&t.dataset.clrd){acts.setClr(t);return}
+  if(e.type==='change'&&t.id==='stmtfile'){const f=t.files[0];t.value='';if(!f)return;const rd=new FileReader();
+    rd.onload=()=>{try{const r=parseStatement(String(rd.result));matchStatement(ui.rcBank,r.lines);ui.stmt={bank:ui.rcBank,lines:r.lines,bal:r.bal};render();toast(r.lines.length+' statement lines read')}catch(x){toast(x.message||'Could not read this file',true)}};
+    rd.readAsText(f);return}
   if(e.type==='change'&&t.dataset.ui){ui[t.dataset.ui]=t.value;render();return}
   if(e.type==='change'&&t.id==='tallyfile'){const f=t.files[0];t.value='';if(!f)return;if((S.vouchers.length||S.parties.length)&&!await ask('Merge this Tally file into your current books? Existing ledgers and vouchers with the same names / numbers are kept as they are. Download a backup first if unsure.'))return;f.arrayBuffer().then(startTallyImport);return}
   if(e.type==='change'&&t.id==='restore'){

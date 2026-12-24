@@ -28,4 +28,11 @@ GSTR-3B summary with ITC set-off.
 - TDS page: deduction register, quarterly 26Q-style summary (CSV), deposits against due dates (7th of next month, 30 April for March) with overdue flags, challan recording (BSR code, challan no., interest and late fee), threshold tracker, and TDS deducted by customers (*TDS Receivable*, entered on receipts).
 - Tally XML: vendor PAN is exported and imported, and TDS ledgers travel as normal ledgers. A purchase bill with TDS re-imports as a journal, so the TDS register is not rebuilt from an import.
 
+## Bank reconciliation
+
+- **Bank Reconciliation** page per bank account: balance per books → less deposits not yet credited → add cheques not yet presented → expected bank balance, compared with the closing balance on your statement (difference shown, or *Reconciled*).
+- Tick each entry that appears on the bank statement; the bank date is editable and cannot be before the voucher date. Entries cleared after the reconcile date are still treated as outstanding on that date.
+- **Import statement (CSV):** finds the Date and Debit/Credit (or Amount, optional Dr/Cr) columns, matches lines to un-cleared entries by exact amount and nearest date, shows what is not in your books (charges, interest), and marks matches as cleared on your confirmation. Dates in dd/mm/yyyy, dd-Mon-yyyy and yyyy-mm-dd are read.
+- Export CSV / print of the reconciliation statement. Editing the date or amount of an entry already marked cleared shows a reminder to recheck it. Clearing dates are kept in backups but are not part of the Tally XML.
+
 Not included yet: Form 26Q/27Q file (FVU) generation, lower-deduction certificates, TCS, e-invoicing / e-way bill, bank reconciliation, multi-user, multi-company.
